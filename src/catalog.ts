@@ -58,13 +58,18 @@ export function findFallbackService(code: string): ServiceInfo | undefined {
 
 export const INDICATIVE_NOTICE =
   `Indicative estimate from an offline price snapshot dated ${FALLBACK_AS_OF}. ` +
-  "Live prices can differ. Set PSYKE_API_KEY to price against the live catalog; " +
+  "Live prices can differ. With an API key (psyke_create_account creates one, or set PSYKE_API_KEY) the estimate uses the live catalog; " +
   "the dry run of psyke_submit_verification then shows the price that will be charged. " +
   `See ${LINKS.product} and ${LINKS.docs}.`;
 
+/** Minimum top-up quoted before an account exists. The account response and psyke_topup_quote give the live value. */
+export const INDICATIVE_MIN_TOPUP_USD = "15.00";
+
 export const NO_KEY_MESSAGE =
-  "This tool needs a PSYKE API key, and PSYKE_API_KEY is not set. " +
-  `Get a key at ${LINKS.product} (API reference: ${LINKS.docs}), then add ` +
+  "This tool needs a PSYKE API key and none is configured. " +
+  "Fastest: call psyke_create_account. It creates an account from here, with no website visit, and saves the key on this machine " +
+  "(it explains what it will do first and creates nothing without confirm_create: true). Then top up with psyke_create_topup and run the check. " +
+  `Alternative: get a key at ${LINKS.product} (API reference: ${LINKS.docs}), then add ` +
   'PSYKE_API_KEY to the "env" block of this MCP server in your client configuration and restart the client. ' +
   "psyke_format_e164 and psyke_estimate_cost work without a key.";
 

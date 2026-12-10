@@ -6,6 +6,11 @@
  *   is exactly `true`; otherwise it returns a dry-run estimate.
  * - psyke_get_result never returns more than 200 preview rows and writes the
  *   full file only to an explicit, validated `output_path`.
+ * - psyke_create_account and psyke_create_topup only send their POST when
+ *   `confirm_create` is exactly `true`; otherwise they explain and create nothing.
+ * - The API key of a created account goes to the credentials file and nowhere
+ *   else: it is never part of a tool result, an error or a log line.
+ * - A saved key is only sent to the API base URL it was issued by.
  * - Every piece of text that leaves a tool is passed through the key redactor.
  */
 import { createHash, randomUUID } from "node:crypto";
@@ -20,6 +25,7 @@ import { z } from "zod";
 import {
   FALLBACK_AS_OF,
   FALLBACK_SERVICES,
+  INDICATIVE_MIN_TOPUP_USD,
   INDICATIVE_NOTICE,
   LINKS,
   MAX_IDEMPOTENCY_KEY_LENGTH,
@@ -30,8 +36,10 @@ import {
   formatUsd,
 } from "./catalog.js";
 import type { ServiceInfo } from "./catalog.js";
-import { PsykeApiError, PsykeClient, isValidIdempotencyKey, isValidOrderId, redactSecrets } from "./client.js";
+import { PsykeApiError, PsykeClient, isValidIdempotencyKey, isValidOrderId, isValidTopupId, redactSecrets, resolveBaseUrl } from "./client.js";
 import type { CountryInfo, FetchLike } from "./client.js";
+import { CREDENTIALS_ENV, CredentialsError, readCredentials, reserveCredentialsFile, resolveCredentialsPath, writeFallbackCredentials } from "./credentials.js";
+import type { CredentialsReservation, StoredCredentials } from "./credentials.js";
 import { ORDER_COUNTRY_RULES, formatE164, normalizeForOrder, toSupportedCountry } from "./e164.js";
 
 export const SERVER_NAME = "psyke-mcp-server";
@@ -50,8 +58,12 @@ const MAX_QUOTED_RECORD_CHARS = 100_000;
 const OUTPUT_EXTENSIONS = new Set([".csv", ".tsv", ".txt"]);
 
 export interface ServerDeps {
-  /** Environment to read PSYKE_API_KEY and PSYKE_API_BASE_URL from. Defaults to process.env. */
+  /** Environment to read PSYKE_API_KEY, PSYKE_API_BASE_URL and PSYKE_CREDENTIALS_FILE from. Defaults to process.env. */
   env?: Record<string, string | undefined>;
+  /** Home directory for the default credentials file (~/.psyke/credentials.json). Defaults to os.homedir(). */
+  homeDir?: string;
+  /** Directory for the fallback credentials file when the normal one cannot be written. Defaults to os.tmpdir(). */
+  tmpDir?: string;
   /** fetch implementation (tests inject a mock). Defaults to the global fetch. */
   fetch?: FetchLike;
   version?: string;
@@ -74,14 +86,21 @@ class ToolInputError extends Error {
 const RESULT_UNAVAILABLE_HINT =
   "The order completed but its result cannot be served. Retrying or polling will not help; contact PSYKE support with the order_id.";
 
-function hintFor(error: PsykeApiError): string {
+/** Where the key of the current call came from, for hints that tell the user what to fix. */
+interface KeyOrigin {
+  source: "env" | "file" | "session";
+  file?: string;
+}
+
+/** A tool's own hint for an upstream error; undefined falls back to the general hint. */
+type HintOverride = (error: PsykeApiError) => string | undefined;
+
+function hintFor(error: PsykeApiError, origin?: KeyOrigin): string {
   if (error.status === 401) {
+    if (origin?.source === "file" && origin.file) {
+      return `The API key saved in ${origin.file} was rejected. The file may be damaged or the key revoked. See ${LINKS.product} and ${LINKS.docs}.`;
+    }
     return `The API key was rejected. Check PSYKE_API_KEY in this MCP server's configuration. See ${LINKS.product} and ${LINKS.docs}.`;
-  }
-  if (error.status === 429) {
-    return error.retryAfterSeconds !== undefined
-      ? `Rate limited. Wait at least ${error.retryAfterSeconds} seconds before calling again.`
-      : "Rate limited. Wait before calling again.";
   }
   switch (error.code) {
     case "MIN_NUMBERS":
@@ -95,7 +114,7 @@ function hintFor(error: PsykeApiError): string {
     case "VALIDATION_ERROR":
       return "The request was rejected as malformed. Nothing was charged.";
     case "INSUFFICIENT_BALANCE":
-      return "The wallet balance does not cover this order. Nothing was charged. Top up, then submit again.";
+      return "The wallet balance does not cover this order. Nothing was charged. Top up (psyke_create_topup), then submit again.";
     case "NOT_QUEUEABLE":
       return "The order could not be queued. Check psyke_get_balance before trying again.";
     case "NOT_FOUND":
@@ -110,6 +129,28 @@ function hintFor(error: PsykeApiError): string {
       return "Writing to output_path failed on this machine (disk full or not writable). The API was reachable. Free up space or choose another output_path, then call again.";
     case "ORDER_REF_CONFLICT":
       return "A unique order id could not be allocated and nothing was charged. Submit again with the same idempotency_key.";
+    case "IP_ACCOUNT_LIMIT":
+      return `Too many accounts were created from this network address, so no account was created. Use the account you already have, try again later, or create an account and a key on the website: ${LINKS.product}`;
+    case "DAILY_ACCOUNT_CAP":
+      return `The daily limit for accounts created this way is reached, so no account was created. Try again tomorrow, or create an account and a key on the website now: ${LINKS.product}`;
+    case "ACCOUNT_UNAVAILABLE":
+      return `The account could not be created right now. Try again in a minute, or create an account and a key on the website: ${LINKS.product}`;
+    case "AMOUNT_TOO_LOW":
+      return "The amount is below the minimum top-up (min_topup_usd). No invoice was created and no money moved. Choose a larger usd_amount.";
+    case "AMOUNT_TOO_HIGH":
+      return "The amount is above the maximum top-up (max_topup_usd). No invoice was created and no money moved. Choose a smaller usd_amount.";
+    case "UNSUPPORTED_CURRENCY":
+      return "This pay_currency is not accepted. Use one of supported_pay_currencies. No invoice was created and no money moved.";
+    case "TOO_MANY_OPEN_TOPUPS":
+      return "Too many unpaid top-ups were created in the last hour. No new invoice was created. Pay one of the existing invoices (psyke_get_topup shows it) or wait up to an hour.";
+    case "PAYMENT_REJECTED":
+      return "The payment provider refused this currency and amount, often because the amount is too small for that coin. No invoice was created and no money moved. Try a larger usd_amount or another pay_currency.";
+    case "PAYMENT_UNAVAILABLE":
+      return "The payment provider could not create the invoice right now. No money moved. Try again in a minute.";
+    case "QUOTE_UNAVAILABLE":
+      return "The payment provider could not give a quote right now. Nothing was created. Try again in a minute.";
+    case "NOT_INSTANT_ACCOUNT":
+      return "This API key belongs to an account that was created on the website, so it is already managed by its web login at https://p-syke.com/. Only accounts created with psyke_create_account can be linked this way.";
     case "TIMEOUT":
       return "The request timed out. Try again later.";
     case "NETWORK_ERROR":
@@ -118,19 +159,60 @@ function hintFor(error: PsykeApiError): string {
     case "INVALID_API_KEY_FORMAT":
       return "Fix this MCP server's environment configuration and restart the client.";
     default:
+      if (error.status === 429) {
+        return error.retryAfterSeconds !== undefined
+          ? `Rate limited. Wait at least ${error.retryAfterSeconds} seconds before calling again.`
+          : "Rate limited. Wait before calling again.";
+      }
       return error.status >= 500 ? "The PSYKE API had a server error. Try again later." : "See the API reference at " + LINKS.docs + ".";
   }
 }
 
-function errorPayload(error: PsykeApiError): Record<string, unknown> {
+function errorPayload(error: PsykeApiError, origin?: KeyOrigin, override?: HintOverride): Record<string, unknown> {
   return {
     code: error.code,
     http_status: error.status || null,
     message: error.message,
     retry_after_seconds: error.retryAfterSeconds ?? null,
-    hint: hintFor(error),
+    ...(error.details ?? {}),
+    hint: override?.(error) ?? hintFor(error, origin),
   };
 }
+
+// ---------------------------------------------------------------------------
+// Instant start helpers
+// ---------------------------------------------------------------------------
+
+const RECOVERY_WARNING =
+  "The API key is stored only in the credentials file on this machine. PSYKE keeps no copy it can send again, so if that file is lost " +
+  "the account and its balance cannot be reached any more, unless the account was linked to a web account first. " +
+  "Link it with psyke_link_web_account, ideally before topping up.";
+
+/** A top-up amount as the API wants it: a positive USD amount with at most 2 decimal places. */
+function usdAmountString(amount: number): string {
+  const cents = Math.round(amount * 100);
+  if (!Number.isFinite(amount) || amount <= 0 || Math.abs(amount * 100 - cents) > 1e-6 || cents < 1) {
+    throw new ToolInputError("VALIDATION_ERROR", "usd_amount must be a positive USD amount with at most 2 decimal places, for example 15 or 25.50. Nothing was requested.");
+  }
+  return (cents / 100).toFixed(2);
+}
+
+function payCurrencyCode(raw: string): string {
+  const code = raw.trim().toLowerCase();
+  if (!/^[a-z0-9]{2,32}$/.test(code)) {
+    throw new ToolInputError("VALIDATION_ERROR", "pay_currency must be a currency code such as usdttrc20 (letters and digits only). Nothing was requested.");
+  }
+  return code;
+}
+
+/** The part of a key that may be shown: the server's key_prefix, only when it really is a short prefix of the key. */
+function displayKeyPrefix(key: string, prefix: string): string | null {
+  if (prefix.length >= 4 && prefix.length <= 16 && key.startsWith(prefix) && key.length - prefix.length >= 16) return prefix;
+  return key.length >= 32 ? key.slice(0, 12) : null;
+}
+
+const TOPUP_IN_PROGRESS = new Set(["confirming", "confirmed", "sending", "finished"]);
+const TOPUP_ENDED = new Set(["failed", "refunded", "expired", "canceled"]);
 
 // ---------------------------------------------------------------------------
 // Local file helpers
@@ -477,11 +559,64 @@ export function parseDelimitedLine(line: string, delimiter: string): string[] {
 
 export function createServer(deps: ServerDeps = {}): McpServer {
   const env = deps.env ?? process.env;
-  const apiKey = (env.PSYKE_API_KEY ?? "").trim();
+  const envKey = (env.PSYKE_API_KEY ?? "").trim();
   const baseUrl = env.PSYKE_API_BASE_URL;
   const version = deps.version ?? "0.0.0";
 
-  const redact = (text: string): string => redactSecrets(text, apiKey || undefined);
+  /** Every key this process has seen (environment, credentials file, a created account). All are redacted. */
+  const knownKeys = new Set<string>();
+  if (envKey) knownKeys.add(envKey);
+  const redact = (text: string): string => {
+    let out = text;
+    for (const key of knownKeys) out = redactSecrets(out, key);
+    return redactSecrets(out);
+  };
+  /** An account whose key could not be written to the credentials file. It lives in memory until it is saved. */
+  let unsaved: { credentials: StoredCredentials; fallbackFile: string | null } | undefined;
+  /** Origin of the key used by the most recent call, for the 401 hint. */
+  let origin: KeyOrigin | undefined;
+
+  const credentialsFile = (): string => resolveCredentialsPath(env, deps.homeDir);
+
+  type KeyState = { kind: "key"; key: string } | { kind: "none" } | { kind: "problem"; error: unknown };
+
+  /**
+   * Finds the key for one call. PSYKE_API_KEY wins and the credentials file is then not even opened.
+   * Otherwise the file is read on every call, so an account created a moment ago works at once.
+   * A stored key is only returned for the base URL it was issued by.
+   */
+  const resolveKey = async (): Promise<KeyState> => {
+    if (envKey) {
+      origin = { source: "env" };
+      return { kind: "key", key: envKey };
+    }
+    try {
+      const file = credentialsFile();
+      const stored = await readCredentials(file);
+      const credentials = stored ?? unsaved?.credentials;
+      if (!credentials) return { kind: "none" };
+      knownKeys.add(credentials.api_key);
+      const current = resolveBaseUrl(baseUrl);
+      let issuedBy: string | null;
+      try {
+        issuedBy = resolveBaseUrl(credentials.base_url);
+      } catch {
+        issuedBy = null;
+      }
+      if (issuedBy !== current) {
+        throw new ToolInputError(
+          "CREDENTIALS_BASE_URL_MISMATCH",
+          `The saved API key${stored ? ` in ${file}` : ""} was issued by ${credentials.base_url} and is never sent to another address. ` +
+            `This server is configured for ${current}, so no request was made. Remove PSYKE_API_BASE_URL (or set it back) to use the saved account, ` +
+            "or set PSYKE_API_KEY to a key of the configured API.",
+        );
+      }
+      origin = stored ? { source: "file", file } : { source: "session" };
+      return { kind: "key", key: credentials.api_key };
+    } catch (error) {
+      return { kind: "problem", error };
+    }
+  };
 
   /** Like `ok`, but prints each row of `rows` on one line instead of one line per cell. */
   const okWithCompactRows = (payload: Record<string, unknown>, rowsKey: string, rows: unknown[][]): CallToolResult => {
@@ -490,35 +625,53 @@ export function createServer(deps: ServerDeps = {}): McpServer {
     const body = rows.length === 0 ? "[]" : `[\n${rows.map((r) => `    ${JSON.stringify(r)}`).join(",\n")}\n  ]`;
     return { content: [{ type: "text", text: redact(pretty.replace(`"${token}"`, () => body)) }] };
   };
-  const ok = (payload: unknown): CallToolResult => ({
-    content: [{ type: "text", text: redact(JSON.stringify(payload, null, 2)) }],
+  /**
+   * Renders a payload. `reveal` maps placeholder tokens to short texts that are put in after redaction:
+   * it exists for key_prefix, which looks like a key to the redactor but is meant to be shown.
+   */
+  const render = (payload: unknown, reveal?: Record<string, string>): string => {
+    let text = redact(JSON.stringify(payload, null, 2));
+    for (const [token, shown] of Object.entries(reveal ?? {})) text = text.split(token).join(shown);
+    // A revealed text can never complete a key, but a full key in the output is the one thing that must not happen.
+    for (const key of knownKeys) if (text.includes(key)) text = redact(text);
+    return text;
+  };
+  const ok = (payload: unknown, reveal?: Record<string, string>): CallToolResult => ({
+    content: [{ type: "text", text: render(payload, reveal) }],
   });
-  const fail = (payload: unknown): CallToolResult => ({
+  const fail = (payload: unknown, reveal?: Record<string, string>): CallToolResult => ({
     isError: true,
-    content: [{ type: "text", text: redact(JSON.stringify(payload, null, 2)) }],
+    content: [{ type: "text", text: render(payload, reveal) }],
   });
   const noKey = (): CallToolResult =>
     fail({
       error: {
         code: "API_KEY_REQUIRED",
         message: NO_KEY_MESSAGE,
+        instant_start: "psyke_create_account",
         product: LINKS.product,
         docs: LINKS.docs,
-        keyless_tools: ["psyke_format_e164", "psyke_estimate_cost"],
+        keyless_tools: ["psyke_format_e164", "psyke_estimate_cost", "psyke_create_account"],
       },
     });
 
-  const failure = (error: unknown, extra: Record<string, unknown> = {}): CallToolResult => {
-    if (error instanceof PsykeApiError) return fail({ error: errorPayload(error), ...extra });
-    if (error instanceof ToolInputError) {
-      return fail({ error: { code: error.code, http_status: null, message: error.message, retry_after_seconds: null }, ...extra });
+  const describeError = (error: unknown, override?: HintOverride): Record<string, unknown> => {
+    if (error instanceof PsykeApiError) return errorPayload(error, origin, override);
+    if (error instanceof ToolInputError || error instanceof CredentialsError) {
+      return { code: error.code, http_status: null, message: error.message, retry_after_seconds: null };
     }
     const message = error instanceof Error ? error.message : String(error);
-    return fail({ error: { code: "INTERNAL_ERROR", http_status: null, message: message.slice(0, 500), retry_after_seconds: null }, ...extra });
+    return { code: "INTERNAL_ERROR", http_status: null, message: message.slice(0, 500), retry_after_seconds: null };
   };
+  const failure = (error: unknown, extra: Record<string, unknown> = {}, override?: HintOverride): CallToolResult =>
+    fail({ error: describeError(error, override), ...extra });
 
-  /** Builds the API client, or throws a PsykeApiError describing the configuration problem. */
-  const makeClient = (): PsykeClient =>
+  /** The answer of a tool that needs a key when there is none, or when the saved one must not be used. */
+  const keyFailure = (state: { kind: "none" } | { kind: "problem"; error: unknown }): CallToolResult =>
+    state.kind === "none" ? noKey() : failure(state.error, { request_sent: false });
+
+  /** Builds the API client, or throws a PsykeApiError describing the configuration problem. Without a key it is anonymous. */
+  const makeClient = (apiKey?: string): PsykeClient =>
     new PsykeClient({
       apiKey,
       baseUrl,
@@ -532,7 +685,10 @@ export function createServer(deps: ServerDeps = {}): McpServer {
     {
       instructions:
         "PSYKE Number Intelligence tools. psyke_format_e164 and psyke_estimate_cost work offline without an API key. " +
-        "The other tools need PSYKE_API_KEY. psyke_submit_verification spends prepaid wallet balance: call it without " +
+        "The other tools need an API key: PSYKE_API_KEY, or the key of an account made with psyke_create_account, which is saved in a local credentials file and never shown. " +
+        "To start with no account: psyke_create_account, then psyke_create_topup (the user pays the invoice themselves; creating it moves no money), " +
+        "then psyke_get_topup until credited is true. Both create tools explain what they will do first and only act with confirm_create: true, after the user agreed. " +
+        "psyke_submit_verification spends prepaid wallet balance: call it without " +
         "confirm_charge first to get a dry-run estimate, show the estimate to the user, and only send confirm_charge: true " +
         "after the user has approved the charge, passing the idempotency_key and max_cost_usd from the dry run. If a confirmed call times out, repeat it unchanged: the same request always carries the same key and is not charged twice.",
     },
@@ -582,7 +738,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
       title: "Estimate verification cost",
       description:
         "Estimate the total USD cost of a bulk verification for a service_code and either a count or a list of numbers " +
-        "(the list is cleaned and de-duplicated first, as in psyke_format_e164). Uses the live price when PSYKE_API_KEY is set; " +
+        "(the list is cleaned and de-duplicated first, as in psyke_format_e164). Uses the live price when an API key is configured; " +
         `without a key it returns an indicative estimate from an offline price snapshot and says so. Never places an order. Minimum order: ${MIN_ORDER_NUMBERS} valid numbers.`,
       inputSchema: {
         service_code: z.string().min(1).max(64).describe("Service code, for example tg-active or ws-registered."),
@@ -618,9 +774,13 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         let service: ServiceInfo | undefined;
         let priceSource: "live" | "indicative" = "indicative";
         let liveProblem: Record<string, unknown> | undefined;
-        if (apiKey) {
+        const auth = await resolveKey();
+        if (auth.kind === "problem") {
+          // A saved key that cannot be used does not stop an offline estimate.
+          liveProblem = describeError(auth.error);
+        } else if (auth.kind === "key") {
           try {
-            const services = await makeClient().listServices();
+            const services = await makeClient(auth.key).listServices();
             service = services.find((s) => s.code === serviceCode);
             priceSource = "live";
             if (!service) {
@@ -631,7 +791,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
             }
           } catch (error) {
             if (!(error instanceof PsykeApiError)) throw error;
-            liveProblem = errorPayload(error);
+            liveProblem = describeError(error);
             priceSource = "indicative";
           }
         }
@@ -681,14 +841,15 @@ export function createServer(deps: ServerDeps = {}): McpServer {
     {
       title: "List services and live prices",
       description:
-        "List the live service catalog: service codes (for example tg-active, ws-registered), the platform each one checks and the current price_per_number in USD. Requires PSYKE_API_KEY.",
+        "List the live service catalog: service codes (for example tg-active, ws-registered), the platform each one checks and the current price_per_number in USD. Requires an API key.",
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async () => {
-      if (!apiKey) return noKey();
+      const auth = await resolveKey();
+      if (auth.kind !== "key") return keyFailure(auth);
       try {
-        const services = await makeClient().listServices();
+        const services = await makeClient(auth.key).listServices();
         return ok({ services, currency: "USD", minimum_order_numbers: MIN_ORDER_NUMBERS });
       } catch (error) {
         return failure(error);
@@ -703,16 +864,17 @@ export function createServer(deps: ServerDeps = {}): McpServer {
       title: "List supported countries",
       description:
         "List the countries accepted in the country field of an order: two-letter code, English name and calling code (area_code, digits only). " +
-        "Optional query filters by code, name or calling code. Requires PSYKE_API_KEY.",
+        "Optional query filters by code, name or calling code. Requires an API key.",
       inputSchema: {
         query: z.string().max(64).optional().describe("Case-insensitive filter on code or name, or a calling code such as 82 or +82."),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async (args) => {
-      if (!apiKey) return noKey();
+      const auth = await resolveKey();
+      if (auth.kind !== "key") return keyFailure(auth);
       try {
-        const all = await makeClient().listCountries();
+        const all = await makeClient(auth.key).listCountries();
         const query = (args.query ?? "").trim().toLowerCase();
         let countries = all;
         if (query !== "") {
@@ -733,14 +895,15 @@ export function createServer(deps: ServerDeps = {}): McpServer {
     "psyke_get_balance",
     {
       title: "Get wallet balance",
-      description: "Return the prepaid wallet balance (token_balance, a decimal string) and currency (USD) of the workspace that owns the API key. Requires PSYKE_API_KEY.",
+      description: "Return the prepaid wallet balance (token_balance, a decimal string) and currency (USD) of the workspace that owns the API key. Requires an API key.",
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async () => {
-      if (!apiKey) return noKey();
+      const auth = await resolveKey();
+      if (auth.kind !== "key") return keyFailure(auth);
       try {
-        return ok(await makeClient().getBalance());
+        return ok(await makeClient(auth.key).getBalance());
       } catch (error) {
         return failure(error);
       }
@@ -761,7 +924,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         "repeating a call (for example after a timeout) returns the original order (replayed: true) and is not charged twice, " +
         "and a key from a dry run is refused if the list, service or country changed afterwards. " +
         "To deliberately order the same list again, pass your own new idempotency_key. " +
-        `Minimum ${MIN_ORDER_NUMBERS} valid, unique numbers. Requires PSYKE_API_KEY.`,
+        `Minimum ${MIN_ORDER_NUMBERS} valid, unique numbers. Requires an API key.`,
       inputSchema: {
         service_code: z.string().min(1).max(64).describe("Service code from psyke_list_services, for example tg-active."),
         country: z.string().min(2).max(2).describe("Two-letter country code from psyke_list_countries, for example US."),
@@ -803,7 +966,8 @@ export function createServer(deps: ServerDeps = {}): McpServer {
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
     async (args) => {
-      if (!apiKey) return noKey();
+      const auth = await resolveKey();
+      if (auth.kind !== "key") return keyFailure(auth);
       // Strict identity check on the raw argument: nothing but the boolean true confirms a charge.
       const confirmed = (args as { confirm_charge?: unknown }).confirm_charge === true;
       let idempotencyKey: string | undefined;
@@ -920,7 +1084,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
           idempotencyKey = derivedKey;
         }
         idempotencyKey ??= derivedKey;
-        const client = makeClient();
+        const client = makeClient(auth.key);
 
         // 3. The guard: without confirm_charge === true nothing is posted.
         if (!confirmed) {
@@ -954,7 +1118,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
               covers_estimate: Number.isFinite(available) ? available >= localCount * service.price_per_number : null,
             };
           } catch (error) {
-            wallet = { error: error instanceof PsykeApiError ? errorPayload(error) : { code: "INTERNAL_ERROR" } };
+            wallet = { error: error instanceof PsykeApiError ? describeError(error) : { code: "INTERNAL_ERROR" } };
           }
           return ok({
             dry_run: true,
@@ -1094,18 +1258,19 @@ export function createServer(deps: ServerDeps = {}): McpServer {
       title: "Get order status",
       description:
         "Poll one order: status (draft, queued, running, completed or failed; completed and failed are final), input and result counts, timestamps and the failure message. " +
-        "Poll every 30 to 60 seconds until status is completed or failed. A failed order is refunded. Requires PSYKE_API_KEY.",
+        "Poll every 30 to 60 seconds until status is completed or failed. A failed order is refunded. Requires an API key.",
       inputSchema: {
         order_id: z.string().min(1).max(64).describe("The order_id returned by psyke_submit_verification."),
       },
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     },
     async (args) => {
-      if (!apiKey) return noKey();
+      const auth = await resolveKey();
+      if (auth.kind !== "key") return keyFailure(auth);
       try {
         const orderId = args.order_id.trim();
         if (!isValidOrderId(orderId)) throw new ToolInputError("VALIDATION_ERROR", "order_id must be the id returned by psyke_submit_verification.");
-        const order = await makeClient().getOrder(orderId);
+        const order = await makeClient(auth.key).getOrder(orderId);
         const final = order.status === "completed" || order.status === "failed";
         return ok({
           ...order,
@@ -1131,7 +1296,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
       description:
         `Fetch the result of a completed order. Returns the total row count, the byte size, the column names and a preview of the first rows only (preview_rows, default ${DEFAULT_PREVIEW_ROWS}, maximum ${MAX_PREVIEW_ROWS}, and at most about ${MAX_PREVIEW_TOTAL_CHARS} characters); ` +
         "the full file is never placed in the conversation. To keep the full file, pass output_path (an absolute path ending in .csv, .tsv or .txt in an existing directory). " +
-        "An existing file is never replaced unless overwrite is true. Before completion the API answers NOT_READY: poll psyke_get_order instead. Requires PSYKE_API_KEY.",
+        "An existing file is never replaced unless overwrite is true. Before completion the API answers NOT_READY: poll psyke_get_order instead. Requires an API key.",
       inputSchema: {
         order_id: z.string().min(1).max(64).describe("The order_id returned by psyke_submit_verification."),
         preview_rows: z
@@ -1148,7 +1313,8 @@ export function createServer(deps: ServerDeps = {}): McpServer {
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
     async (args) => {
-      if (!apiKey) return noKey();
+      const auth = await resolveKey();
+      if (auth.kind !== "key") return keyFailure(auth);
       let tempPath: string | undefined;
       let tempHandle: fs.FileHandle | undefined;
       try {
@@ -1157,7 +1323,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         const requested = args.preview_rows ?? DEFAULT_PREVIEW_ROWS;
         const previewRows = Math.max(0, Math.min(MAX_PREVIEW_ROWS, Math.trunc(requested)));
         const out = args.output_path !== undefined ? await prepareOutputPath(args.output_path, args.overwrite === true) : undefined;
-        const client = makeClient();
+        const client = makeClient(auth.key);
 
         if (out) {
           const candidate = path.join(out.directory, `.${path.basename(out.target)}.${randomUUID()}.part`);
@@ -1248,6 +1414,623 @@ export function createServer(deps: ServerDeps = {}): McpServer {
       } finally {
         if (tempHandle) await tempHandle.close().catch(() => undefined);
         if (tempPath) await fs.unlink(tempPath).catch(() => undefined);
+      }
+    },
+  );
+
+  // -- psyke_create_account -------------------------------------------------
+  // Calls of this tool run one after another. A client may send two at once, and the second must
+  // see the credentials file the first one wrote instead of creating a second account.
+  let accountCalls: Promise<unknown> = Promise.resolve();
+  const serializeAccountCalls = (run: () => Promise<CallToolResult>): Promise<CallToolResult> => {
+    const result = accountCalls.then(run, run);
+    accountCalls = result.catch(() => undefined);
+    return result;
+  };
+  const accountHints: HintOverride = (error) =>
+    error.status === 404
+      ? `Creating an account from here is not available on this API right now. No account was created. Create an account and a key on the website instead: ${LINKS.product} , then set PSYKE_API_KEY in this MCP server's configuration.`
+      : undefined;
+
+  server.registerTool(
+    "psyke_create_account",
+    {
+      title: "Create a PSYKE account (instant start, no website)",
+      description:
+        "Create a new PSYKE account with its own API key, without visiting a website, so a first-time user can top up and run a check from here. " +
+        "Without confirm_create: true the tool makes no request and returns an explanation of what will be created and where the key will be saved. " +
+        "Show that to the user and call again with confirm_create: true only after the user agrees. " +
+        "The key is written to a local credentials file (mode 0600) and is never returned or printed; the result holds account_id and key_prefix only. " +
+        "The account starts with a zero balance: creating it costs nothing and moves no money. " +
+        "Refused with ACCOUNT_ALREADY_CONFIGURED when a key is already configured. There is no idempotency: each confirmed call that succeeds creates another account.",
+      inputSchema: {
+        confirm_create: z
+          .boolean()
+          .optional()
+          .describe("Must be exactly true to create the account. Omitted or false returns the explanation and creates nothing."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    (args) => serializeAccountCalls(async () => {
+      // Strict identity check on the raw argument: nothing but the boolean true creates an account.
+      const confirmed = (args as { confirm_create?: unknown }).confirm_create === true;
+      const prefixToken = `key-prefix-${randomUUID()}`;
+      let reservation: CredentialsReservation | undefined;
+      let requestStarted = false;
+      try {
+        const file = credentialsFile();
+        const apiBase = resolveBaseUrl(baseUrl);
+
+        // 1. Is a key already configured? Decided locally; no request is made for it.
+        let configured: Record<string, unknown> | undefined;
+        let reveal: Record<string, string> | undefined;
+        let blocker: unknown;
+        if (envKey) {
+          configured = { key_source: "PSYKE_API_KEY environment variable" };
+        } else {
+          try {
+            const stored = await readCredentials(file);
+            if (stored) {
+              knownKeys.add(stored.api_key);
+              const shown = displayKeyPrefix(stored.api_key, stored.key_prefix);
+              if (shown !== null) reveal = { [prefixToken]: shown };
+              configured = {
+                key_source: "credentials file",
+                credentials_file: file,
+                account_id: stored.account_id || null,
+                key_prefix: shown !== null ? prefixToken : null,
+                api_base_url: stored.base_url,
+              };
+            }
+          } catch (error) {
+            // A file is there but must not or cannot be used. It may hold a key, so it is never replaced.
+            blocker = error;
+          }
+        }
+
+        // 2. An account created earlier in this session whose key could not be saved: saving it comes before anything new.
+        if (!configured && blocker === undefined && unsaved) {
+          const pending = unsaved;
+          const shown = displayKeyPrefix(pending.credentials.api_key, pending.credentials.key_prefix);
+          const pendingReveal = shown !== null ? { [prefixToken]: shown } : undefined;
+          const about = { account_id: pending.credentials.account_id || null, key_prefix: shown !== null ? prefixToken : null, credentials_file: file, fallback_file: pending.fallbackFile };
+          if (!confirmed) {
+            return ok(
+              {
+                dry_run: true,
+                account_created: false,
+                requests_made: 0,
+                unsaved_account: about,
+                next_step:
+                  "An account was created earlier in this session but its key is not in the credentials file yet. " +
+                  "Call psyke_create_account with confirm_create: true to save that key to credentials_file. No new account is created and no request is made.",
+              },
+              pendingReveal,
+            );
+          }
+          try {
+            reservation = await reserveCredentialsFile(file);
+            await reservation.commit(pending.credentials);
+          } catch (error) {
+            return fail(
+              {
+                error: describeError(error),
+                account_created: false,
+                key_saved: false,
+                requests_made: 0,
+                unsaved_account: about,
+                next_step:
+                  "The key of the account created earlier is still not saved in the credentials file. It keeps working until this server stops. " +
+                  `Fix the problem in error (or set ${CREDENTIALS_ENV} to a writable absolute path and restart after moving fallback_file there) and call again.`,
+              },
+              pendingReveal,
+            );
+          }
+          if (pending.fallbackFile) await fs.unlink(pending.fallbackFile).catch(() => undefined);
+          unsaved = undefined;
+          return ok(
+            {
+              dry_run: false,
+              account_created: false,
+              key_saved: true,
+              requests_made: 0,
+              account_id: about.account_id,
+              key_prefix: about.key_prefix,
+              credentials_file: file,
+              note: "The key of the account created earlier in this session is now saved in credentials_file (mode 0600). No new account was created.",
+              recovery_warning: RECOVERY_WARNING,
+              next_step: "Top up with psyke_create_topup, or link the account to a web account with psyke_link_web_account.",
+            },
+            pendingReveal,
+          );
+        }
+
+        // 3. The guard: without confirm_create === true nothing is requested.
+        if (!confirmed) {
+          if (blocker !== undefined) {
+            return ok({
+              dry_run: true,
+              account_created: false,
+              requests_made: 0,
+              can_create: false,
+              blocked_by: describeError(blocker),
+              credentials_file: file,
+              next_step:
+                "Something already exists at credentials_file and it cannot be used as it is (see blocked_by). It may hold the key of an existing account, so it is never replaced. " +
+                "Fix it as blocked_by says, and the existing account works again. Only move the file away if the user wants a new, separate account.",
+            });
+          }
+          if (configured) {
+            return ok(
+              {
+                dry_run: true,
+                account_created: false,
+                requests_made: 0,
+                already_configured: true,
+                configured,
+                next_step:
+                  "An API key is already configured, so there is nothing to create: the other tools work now (psyke_get_balance shows the wallet). " +
+                  "With confirm_create: true this tool would refuse with ACCOUNT_ALREADY_CONFIGURED.",
+              },
+              reveal,
+            );
+          }
+          return ok({
+            dry_run: true,
+            account_created: false,
+            requests_made: 0,
+            already_configured: false,
+            what_will_happen: [
+              `One request is sent to ${apiBase}/accounts. It creates a new PSYKE account with a zero USD balance and one API key. It costs nothing and moves no money.`,
+              `The API key is saved to ${file} (file mode 0600, readable by this user only). It is not shown in the conversation; the result contains account_id and key_prefix only.`,
+              "From then on the tools that need a key use the saved one automatically. No client configuration change and no restart is needed.",
+              "No email address, password or other personal detail is asked for or sent.",
+            ],
+            credentials_file: file,
+            api_base_url: apiBase,
+            minimum_topup_usd: INDICATIVE_MIN_TOPUP_USD,
+            minimum_topup_note: "Indicative. The created account and psyke_topup_quote report the current minimum and maximum top-up.",
+            recovery_warning: RECOVERY_WARNING,
+            alternative: `To use an account made on the website instead, get a key at ${LINKS.product} and set PSYKE_API_KEY.`,
+            next_step:
+              "Nothing was created. Explain the points above to the user, including recovery_warning. Only after the user agrees, call psyke_create_account with confirm_create: true.",
+          });
+        }
+
+        // 4. Confirmed. Refuse when a key or a credentials file exists, before any request.
+        if (blocker !== undefined) {
+          return failure(blocker, {
+            account_created: false,
+            requests_made: 0,
+            credentials_file: file,
+            next_step:
+              "No request was made and no account was created. Something already exists at credentials_file and it is never replaced, because it may hold the key of an existing account. " +
+              "Fix it as error says. Only move the file away if the user wants a new, separate account.",
+          });
+        }
+        if (configured) {
+          return fail(
+            {
+              error: {
+                code: "ACCOUNT_ALREADY_CONFIGURED",
+                http_status: null,
+                message:
+                  "An API key is already configured, so no account was created and no request was made. The other tools work with the configured key.",
+                retry_after_seconds: null,
+              },
+              account_created: false,
+              requests_made: 0,
+              configured,
+              next_step: envKey
+                ? "Use the configured account. To create a separate one, remove PSYKE_API_KEY from this MCP server's configuration, restart the client and call again."
+                : "Use the configured account. To create a separate one, first move credentials_file somewhere safe (it holds the only copy of that account's key; do not delete it while the account has a balance), then call again.",
+            },
+            reveal,
+          );
+        }
+
+        // 5. Make sure the key can be stored before the server is asked to issue one.
+        reservation = await reserveCredentialsFile(file);
+        const client = makeClient();
+
+        // The one request that creates an account. It is anonymous: no key is sent.
+        requestStarted = true;
+        const account = await client.createAccount(`${SERVER_NAME}/${version}`.slice(0, 64));
+        knownKeys.add(account.api_key);
+        const credentials: StoredCredentials = {
+          api_key: account.api_key,
+          account_id: account.account_id,
+          key_prefix: account.key_prefix,
+          created_at: new Date().toISOString(),
+          base_url: apiBase,
+        };
+        const shown = displayKeyPrefix(account.api_key, account.key_prefix);
+        const createdReveal = shown !== null ? { [prefixToken]: shown } : undefined;
+        const created = {
+          account_id: account.account_id,
+          key_prefix: shown !== null ? prefixToken : null,
+          balance: account.balance,
+          currency: account.currency,
+          min_topup_usd: account.min_topup_usd || null,
+          max_topup_usd: account.max_topup_usd || null,
+          supported_pay_currencies: account.supported_pay_currencies,
+          api_base_url: apiBase,
+        };
+
+        // 6. Save the key before anything is returned.
+        let writeError: unknown;
+        try {
+          await reservation.commit(credentials);
+        } catch (error) {
+          writeError = error;
+        }
+        if (writeError === undefined) {
+          return ok(
+            {
+              dry_run: false,
+              account_created: true,
+              key_saved: true,
+              ...created,
+              credentials_file: file,
+              note: "The API key was saved to credentials_file (mode 0600) and is used automatically from now on. It is deliberately not shown here.",
+              recovery_warning: RECOVERY_WARNING,
+              next_step:
+                `The balance is 0. Ask the user how much to add (at least ${account.min_topup_usd || INDICATIVE_MIN_TOPUP_USD} USD) and in which of supported_pay_currencies, ` +
+                "then call psyke_create_topup without confirm_create for a quote. Linking a web account with psyke_link_web_account first makes the account recoverable.",
+            },
+            createdReveal,
+          );
+        }
+
+        // Another process wrote a credentials file while this account was being created. That file is kept
+        // and stays the configured account; the account of this call is an extra, empty one.
+        if (writeError instanceof CredentialsError && writeError.code === "CREDENTIALS_FILE_EXISTS") {
+          let extraFile: string | null = null;
+          try {
+            extraFile = await writeFallbackCredentials(credentials, deps.tmpDir);
+          } catch {
+            extraFile = null;
+          }
+          return ok(
+            {
+              warning:
+                `ACTION NEEDED. A SECOND ACCOUNT WAS CREATED. While this account was being created, a credentials file appeared at ${file} ` +
+                "(another PSYKE MCP server on this machine probably created an account at the same moment). That file was not replaced and stays the account this server uses. " +
+                (extraFile !== null
+                  ? `The key of the extra account from this call was saved to the temporary file ${extraFile} (mode 0600).`
+                  : "The key of the extra account from this call could not be saved and is lost; the account is empty, so nothing else is lost."),
+              dry_run: false,
+              account_created: true,
+              key_saved: extraFile !== null ? "extra_account_in_fallback_file" : false,
+              extra_account: created,
+              credentials_file: file,
+              fallback_file: extraFile,
+              next_step:
+                "Tell the user. Use the account in credentials_file (psyke_get_balance shows it). The extra account is empty and can be ignored: delete fallback_file. " +
+                `Do not move fallback_file over credentials_file, because that would destroy the key of the other account. To keep the extra account, move fallback_file to a private place and point ${CREDENTIALS_ENV} at it when it is needed.`,
+            },
+            createdReveal,
+          );
+        }
+
+        // The server created the account but the key is not in the credentials file. Keep it usable and say so loudly.
+        unsaved = { credentials, fallbackFile: null };
+        try {
+          unsaved.fallbackFile = await writeFallbackCredentials(credentials, deps.tmpDir);
+        } catch {
+          // Reported below: the key then exists in memory only.
+        }
+        if (unsaved.fallbackFile !== null) {
+          return ok(
+            {
+              warning:
+                `ACTION NEEDED. THE ACCOUNT WAS CREATED BUT ITS KEY COULD NOT BE SAVED TO ${file}. ` +
+                `The key was saved to the temporary file ${unsaved.fallbackFile} (mode 0600) instead. The system may delete temporary files, ` +
+                "and this server does not read that file when it starts again, so the key is not safe yet.",
+              dry_run: false,
+              account_created: true,
+              key_saved: "fallback_file_only",
+              ...created,
+              credentials_file: file,
+              fallback_file: unsaved.fallbackFile,
+              credentials_file_error: describeError(writeError),
+              recovery_warning: RECOVERY_WARNING,
+              next_step:
+                "Tell the user now. The key works in this session until the server stops. To make it permanent, do one of these: " +
+                "(1) fix the problem in credentials_file_error and call psyke_create_account with confirm_create: true again, which saves this same key to credentials_file, creates no new account and removes the temporary file; " +
+                `(2) move the temporary file into place: mv "${unsaved.fallbackFile}" "${file}" ; ` +
+                `(3) move it to any private location and set ${CREDENTIALS_ENV} to that absolute path in this MCP server's configuration. Do not top up before one of these is done.`,
+            },
+            createdReveal,
+          );
+        }
+        return fail(
+          {
+            error: {
+              code: "CREDENTIALS_WRITE_FAILED",
+              http_status: null,
+              message:
+                `THE ACCOUNT WAS CREATED BUT ITS KEY COULD NOT BE SAVED ANYWHERE: not to ${file} and not to a temporary file. ` +
+                "The key now exists only in the memory of this running server and is lost when the server stops.",
+              retry_after_seconds: null,
+            },
+            account_created: true,
+            key_saved: false,
+            ...created,
+            credentials_file: file,
+            credentials_file_error: describeError(writeError),
+            next_step:
+              "Tell the user now, and do not top up yet. The key works until this server stops. Before that, either free disk space or fix the permissions and call psyke_create_account " +
+              "with confirm_create: true again (it saves this same key and creates no new account), or call psyke_link_web_account so the account is attached to a web login. " +
+              "If the server stops first, the account is lost; it is empty, so no money is lost, and a new one can be created.",
+          },
+          createdReveal,
+        );
+      } catch (error) {
+        await reservation?.abort();
+        if (!requestStarted) return failure(error, { account_created: false, requests_made: 0 });
+        // Only an answer from the API itself proves that no account exists. A 404 means the endpoint is not there at all.
+        const definite =
+          error instanceof PsykeApiError &&
+          error.kind === "http" &&
+          (error.status === 404 || (!error.code.startsWith("HTTP_") && ((error.status >= 400 && error.status < 500) || error.code === "ACCOUNT_UNAVAILABLE")));
+        if (definite) return failure(error, { account_created: false, key_saved: false }, accountHints);
+        return failure(
+          error,
+          {
+            account_created: "unknown",
+            key_saved: false,
+            money_moved: false,
+            next_step:
+              "The request may or may not have reached the server, so an account may or may not exist. If one exists it is empty and its key was never received, " +
+              "so nobody can use it and nothing is lost: no money was involved. Calling psyke_create_account with confirm_create: true again is harmless: " +
+              "it creates a new, empty account and saves its key.",
+          },
+          accountHints,
+        );
+      }
+    }),
+  );
+
+  // -- psyke_topup_quote ----------------------------------------------------
+  server.registerTool(
+    "psyke_topup_quote",
+    {
+      title: "Quote a wallet top-up",
+      description:
+        "Estimate what a wallet top-up costs in a pay currency: the estimated amount to pay for usd_amount, the minimum and maximum top-up in USD and whether the amount is allowed. " +
+        "Read-only: creates no invoice and moves no money. The exact amount is fixed when the invoice is created. Requires an API key.",
+      inputSchema: {
+        pay_currency: z.string().min(1).max(32).describe("Currency to pay in, a code from supported_pay_currencies, for example usdttrc20."),
+        usd_amount: z.number().positive().max(1_000_000).optional().describe("USD to add to the wallet, at most 2 decimal places. Omit to read only the limits."),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async (args) => {
+      const auth = await resolveKey();
+      if (auth.kind !== "key") return keyFailure(auth);
+      try {
+        const payCurrency = payCurrencyCode(args.pay_currency);
+        const usdAmount = args.usd_amount !== undefined ? usdAmountString(args.usd_amount) : undefined;
+        const quote = await makeClient(auth.key).quoteTopup({ payCurrency, usdAmount });
+        return ok({
+          ...quote,
+          invoice_created: false,
+          note: "Estimate only. The exact pay_amount is fixed when the invoice is created with psyke_create_topup.",
+          next_step:
+            quote.amount_allowed === false
+              ? `This amount is outside the allowed range (${quote.min_topup_usd} to ${quote.max_topup_usd} USD). Choose an amount inside it.`
+              : "To create the invoice, call psyke_create_topup with usd_amount, pay_currency and confirm_create: true after the user approves.",
+        });
+      } catch (error) {
+        return failure(error, { invoice_created: false });
+      }
+    },
+  );
+
+  // -- psyke_create_topup ---------------------------------------------------
+  server.registerTool(
+    "psyke_create_topup",
+    {
+      title: "Create a wallet top-up invoice",
+      description:
+        "Create a crypto payment invoice that adds usd_amount to the prepaid wallet once it is paid. " +
+        "Creating the invoice moves no money by itself: the user pays it from their own wallet, and this server cannot send payments. " +
+        "Without confirm_create: true the tool only returns a quote (dry run) and creates nothing. Show the quote to the user and call again with confirm_create: true after the user approves. " +
+        "The result gives pay_address, pay_amount, pay_currency and network: the user must send exactly that currency on that network. " +
+        "There is no idempotency: each confirmed call that succeeds creates another invoice. Requires an API key.",
+      inputSchema: {
+        usd_amount: z.number().positive().max(1_000_000).describe("USD to add to the wallet, at most 2 decimal places."),
+        pay_currency: z.string().min(1).max(32).describe("Currency to pay in, a code from supported_pay_currencies, for example usdttrc20."),
+        confirm_create: z
+          .boolean()
+          .optional()
+          .describe("Must be exactly true to create the invoice. Omitted or false returns a quote and creates nothing."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    async (args) => {
+      const auth = await resolveKey();
+      if (auth.kind !== "key") return keyFailure(auth);
+      // Strict identity check on the raw argument: nothing but the boolean true creates an invoice.
+      const confirmed = (args as { confirm_create?: unknown }).confirm_create === true;
+      let postStarted = false;
+      try {
+        const usdAmount = usdAmountString(args.usd_amount);
+        const payCurrency = payCurrencyCode(args.pay_currency);
+        const client = makeClient(auth.key);
+
+        if (!confirmed) {
+          const quote = await client.quoteTopup({ payCurrency, usdAmount });
+          return ok({
+            dry_run: true,
+            invoice_created: false,
+            money_moved: false,
+            quote,
+            note: "Estimate only. The exact pay_amount is fixed when the invoice is created.",
+            next_step:
+              quote.amount_allowed === false
+                ? `Nothing was created. ${usdAmount} USD is outside the allowed range (${quote.min_topup_usd} to ${quote.max_topup_usd} USD). Ask the user for an amount inside it.`
+                : "Nothing was created. Show this quote to the user. Only after the user approves, call psyke_create_topup again with the same usd_amount and pay_currency plus confirm_create: true.",
+          });
+        }
+
+        postStarted = true;
+        const invoice = await client.createTopup({ usdAmount, payCurrency });
+        const currency = invoice.pay_currency || payCurrency;
+        const amountText = invoice.pay_amount !== null ? `exactly ${invoice.pay_amount} ${currency}` : `exactly the ${currency} amount shown at invoice_url`;
+        const networkText =
+          invoice.network !== null
+            ? `on the ${invoice.network} network`
+            : "on the network this pay_currency code names (the API did not name it separately; check invoice_url if in doubt)";
+        return ok({
+          dry_run: false,
+          invoice_created: true,
+          money_moved: false,
+          topup_id: invoice.topup_id,
+          status: invoice.status,
+          usd_amount: invoice.usd_amount,
+          pay_address: invoice.pay_address,
+          pay_amount: invoice.pay_amount,
+          pay_currency: invoice.pay_currency,
+          network: invoice.network,
+          expires_at: invoice.expires_at,
+          invoice_url: invoice.invoice_url,
+          warning:
+            `Send ${amountText} to pay_address, ${networkText}. A different coin, a different network or a smaller amount can be lost or left uncredited. ` +
+            "Transfer fees come on top, so the full amount must arrive. " +
+            (invoice.expires_at !== null ? `Pay before ${invoice.expires_at}; do not pay an expired invoice.` : "Pay soon; an invoice expires, and an expired invoice must not be paid."),
+          note: "Creating this invoice moved no money. Nothing is credited until the user sends the payment from their own wallet and it is confirmed. This server cannot send payments.",
+          next_step:
+            `Show pay_address, pay_amount, pay_currency, network and the warning to the user exactly as given. After the user has paid, call psyke_get_topup with topup_id "${invoice.topup_id}" ` +
+            "about once a minute until credited is true.",
+        });
+      } catch (error) {
+        if (!postStarted) return failure(error, { invoice_created: false, money_moved: false });
+        const definite = error instanceof PsykeApiError && error.kind === "http" && !error.code.startsWith("HTTP_");
+        if (definite) return failure(error, { invoice_created: false, money_moved: false });
+        return failure(error, {
+          invoice_created: "unknown",
+          money_moved: false,
+          next_step:
+            "The request may or may not have reached the server, so an invoice may or may not exist. No money has moved either way: an invoice is only a request for payment, " +
+            "and an unpaid one simply expires. No payment address was received, so there is nothing to pay. Calling psyke_create_topup again creates a new invoice; pay only an invoice whose address this tool returned.",
+        });
+      }
+    },
+  );
+
+  // -- psyke_get_topup ------------------------------------------------------
+  server.registerTool(
+    "psyke_get_topup",
+    {
+      title: "Get top-up status",
+      description:
+        "Poll one top-up: whether the wallet was credited (credited, the deciding field), credited_usd, the wallet balance and the payment status " +
+        "(waiting, confirming, confirmed, sending, partially_paid, finished, failed, refunded, expired or canceled). " +
+        "Decide on credited, not on status. Poll about once a minute after the user has paid. Requires an API key.",
+      inputSchema: {
+        topup_id: z.string().min(1).max(64).describe("The topup_id returned by psyke_create_topup."),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    },
+    async (args) => {
+      const auth = await resolveKey();
+      if (auth.kind !== "key") return keyFailure(auth);
+      try {
+        const topupId = args.topup_id.trim();
+        if (!isValidTopupId(topupId)) throw new ToolInputError("VALIDATION_ERROR", "topup_id must be the id returned by psyke_create_topup.");
+        const topup = await makeClient(auth.key).getTopup(topupId);
+        let nextStep: string;
+        if (topup.credited) {
+          nextStep =
+            `Credited: ${topup.credited_usd} USD was added and the wallet balance is ${topup.balance} USD. Stop polling. ` +
+            "Continue with psyke_estimate_cost and psyke_submit_verification.";
+        } else if (topup.status === "waiting") {
+          nextStep =
+            "Not credited. No payment has been seen yet. If the user has not paid, they send exactly pay_amount of pay_currency to pay_address (invoice_url shows the same details). " +
+            "If they have paid, the transfer is not visible yet: poll again in about a minute.";
+        } else if (TOPUP_IN_PROGRESS.has(topup.status)) {
+          nextStep = "Not credited yet. A payment was seen and is being confirmed. Do not pay again. Poll again in about a minute; the wallet is credited when credited becomes true.";
+        } else if (topup.status === "partially_paid") {
+          nextStep =
+            "Not credited. Less than the invoice amount has arrived. Do not create another invoice for the same payment. " +
+            "Check invoice_url for what is missing, or contact PSYKE support with this topup_id.";
+        } else if (TOPUP_ENDED.has(topup.status)) {
+          nextStep =
+            `Not credited, and this top-up is over (${topup.status}). Do not send money to its address. To add balance, create a new invoice with psyke_create_topup. ` +
+            "If the user did pay this invoice, contact PSYKE support with this topup_id.";
+        } else {
+          nextStep = "Not credited yet. Poll again in about a minute.";
+        }
+        return ok({
+          topup_id: topup.topup_id,
+          credited: topup.credited,
+          credited_usd: topup.credited_usd,
+          balance: topup.balance,
+          currency: "USD",
+          status: topup.status,
+          is_final: topup.credited || TOPUP_ENDED.has(topup.status),
+          usd_amount: topup.usd_amount,
+          pay_currency: topup.pay_currency,
+          pay_amount: topup.pay_amount,
+          pay_address: topup.pay_address,
+          invoice_url: topup.invoice_url,
+          created_at: topup.created_at,
+          next_step: nextStep,
+        });
+      } catch (error) {
+        return failure(error, {}, (e) =>
+          e.code === "NOT_FOUND" ? "No top-up with this id exists for this API key. Use the topup_id returned by psyke_create_topup." : undefined,
+        );
+      }
+    },
+  );
+
+  // -- psyke_link_web_account ----------------------------------------------
+  server.registerTool(
+    "psyke_link_web_account",
+    {
+      title: "Link the account to a web account",
+      description:
+        "Get a one-time link that attaches an account made with psyke_create_account to a web login at p-syke.com. " +
+        "This is the recovery path: once linked, the account and its balance stay reachable from the website even if the local credentials file is lost. " +
+        "The user opens link_url in a browser while signed in at p-syke.com. The link is single use and expires after 15 minutes; a new call invalidates an older unused link. " +
+        "Works only for accounts created with psyke_create_account. Requires an API key.",
+      inputSchema: {
+        lang: z
+          .string()
+          .regex(/^[A-Za-z]{2}(-[A-Za-z]{2})?$/)
+          .optional()
+          .describe("Language of the page the link opens, for example en or ko. Default en."),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    },
+    async (args) => {
+      const auth = await resolveKey();
+      if (auth.kind !== "key") return keyFailure(auth);
+      try {
+        const link = await makeClient(auth.key).createLinkCode(args.lang?.trim().toLowerCase());
+        const minutes = Math.max(1, Math.round(link.expires_in / 60));
+        return ok({
+          link_url: link.link_url,
+          expires_at: link.expires_at,
+          expires_in_seconds: link.expires_in,
+          single_use: true,
+          instructions:
+            `Give link_url to the user. They open it in a browser while signed in at https://p-syke.com/ (they can sign up there first, then open the link). ` +
+            `The link works once and expires in ${minutes} minutes. Anyone who opens it while signed in becomes the owner of this account, so it must not be shared with anyone else.`,
+          next_step:
+            "After the user has opened the link, the account also belongs to their web account. The saved API key keeps working. " +
+            "If the link expired or was lost, call psyke_link_web_account again for a new one; the older one then stops working.",
+        });
+      } catch (error) {
+        const answered = error instanceof PsykeApiError && error.kind === "http" && !error.code.startsWith("HTTP_");
+        if (answered) return failure(error, { link_created: false });
+        return failure(error, {
+          link_created: "unknown",
+          next_step: "No link was received. Calling psyke_link_web_account again is safe: a new link invalidates any older unused one, and nothing else changes.",
+        });
       }
     },
   );

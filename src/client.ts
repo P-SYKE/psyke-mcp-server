@@ -1,13 +1,15 @@
 /**
  * Typed fetch client for the PSYKE API (https://api.p-syke.com/api/reseller).
  *
- * - Every request carries the API key in the `X-Reseller-API-Key` header.
+ * - Every request carries the API key in the `X-Reseller-API-Key` header,
+ *   except `POST /accounts`, which is anonymous and is sent without it.
  * - Every request has a timeout that also covers reading the body.
  * - Redirects are refused, so the key is never forwarded to another host.
  * - Upstream errors become `PsykeApiError` with `code`, `message`, HTTP status
  *   and `retryAfterSeconds`.
  * - Nothing here retries. `POST /orders` charges the wallet, so a retry is the
- *   caller's decision and must reuse the same Idempotency-Key.
+ *   caller's decision and must reuse the same Idempotency-Key. `POST /accounts`
+ *   and `POST /topups` have no idempotency key: a repeat creates a second one.
  */
 import { DEFAULT_BASE_URL, MAX_IDEMPOTENCY_KEY_LENGTH } from "./catalog.js";
 import type { ServiceInfo } from "./catalog.js";
@@ -57,6 +59,60 @@ export interface ResultDownload {
   totalBytes: number;
 }
 
+/** POST /accounts. `api_key` is shown by the API once and must never be printed. */
+export interface AccountCreation {
+  account_id: string;
+  api_key: string;
+  key_prefix: string;
+  balance: string;
+  currency: string;
+  min_topup_usd: string;
+  max_topup_usd: string;
+  supported_pay_currencies: string[];
+}
+
+export interface TopupQuote {
+  pay_currency: string;
+  usd_amount: string | null;
+  estimated_pay_amount: string | null;
+  min_topup_usd: string;
+  max_topup_usd: string;
+  amount_allowed: boolean | null;
+}
+
+export interface TopupInvoice {
+  topup_id: string;
+  status: string;
+  usd_amount: string;
+  pay_currency: string;
+  pay_amount: string | null;
+  pay_address: string;
+  invoice_url: string | null;
+  network: string | null;
+  expires_at: string | null;
+}
+
+export interface TopupStatus {
+  topup_id: string;
+  status: string;
+  usd_amount: string;
+  pay_currency: string;
+  pay_amount: string | null;
+  pay_address: string;
+  invoice_url: string | null;
+  /** The deciding field: true once the wallet was credited. */
+  credited: boolean;
+  credited_usd: string;
+  balance: string;
+  created_at: string;
+}
+
+export interface LinkCode {
+  link_url: string;
+  expires_at: string;
+  expires_in: number;
+}
+
 export type ErrorKind = "http" | "timeout" | "network" | "invalid_response" | "config" | "local_io";
 
 export class PsykeApiError extends Error {
@@ -65,14 +121,17 @@ export class PsykeApiError extends Error {
   readonly status: number;
   readonly code: string;
   readonly retryAfterSeconds: number | undefined;
+  /** Whitelisted extra fields of an API error body (limits and supported currencies). */
+  readonly details: Record<string, unknown> | undefined;
 
-  constructor(args: { kind: ErrorKind; status: number; code: string; message: string; retryAfterSeconds?: number }) {
+  constructor(args: { kind: ErrorKind; status: number; code: string; message: string; retryAfterSeconds?: number; details?: Record<string, unknown> }) {
     super(args.message);
     this.name = "PsykeApiError";
     this.kind = args.kind;
     this.status = args.status;
     this.code = args.code;
     this.retryAfterSeconds = args.retryAfterSeconds;
+    this.details = args.details;
   }
 }
 
@@ -132,8 +191,25 @@ export function isValidIdempotencyKey(key: string): boolean {
   return key.length >= 1 && key.length <= MAX_IDEMPOTENCY_KEY_LENGTH && /^[\x21-\x7e]([\x20-\x7e]*[\x21-\x7e])?$/.test(key);
 }
 
+const TOPUP_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function isValidTopupId(topupId: string): boolean {
+  return TOPUP_ID_PATTERN.test(topupId);
+}
+
+function nullableString(value: unknown): string | null {
+  if (typeof value === "string") return value === "" ? null : value;
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return null;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string").slice(0, 100) : [];
+}
+
 export interface ClientOptions {
-  apiKey: string;
+  /** Omit for an anonymous client, which can only call `createAccount`. */
+  apiKey?: string;
   baseUrl?: string;
   fetch?: FetchLike;
   /** Timeout for JSON requests. */
@@ -180,7 +256,7 @@ function fileNameFromDisposition(header: string | null): string | null {
 
 export class PsykeClient {
   readonly baseUrl: string;
-  private readonly apiKey: string;
+  private readonly apiKey: string | undefined;
   private readonly fetchImpl: FetchLike;
   private readonly timeoutMs: number;
   private readonly uploadTimeoutMs: number;
@@ -188,8 +264,10 @@ export class PsykeClient {
   private readonly userAgent: string;
 
   constructor(options: ClientOptions) {
-    const problem = describeKeyProblem(options.apiKey);
-    if (problem) throw new PsykeApiError({ kind: "config", status: 0, code: "INVALID_API_KEY_FORMAT", message: problem });
+    if (options.apiKey !== undefined) {
+      const problem = describeKeyProblem(options.apiKey);
+      if (problem) throw new PsykeApiError({ kind: "config", status: 0, code: "INVALID_API_KEY_FORMAT", message: problem });
+    }
     this.apiKey = options.apiKey;
     this.baseUrl = resolveBaseUrl(options.baseUrl);
     const impl = options.fetch ?? (globalThis.fetch as FetchLike | undefined);
@@ -214,9 +292,14 @@ export class PsykeClient {
   private async send<T>(
     method: "GET" | "POST",
     path: string,
-    init: { body?: FormData; headers?: Record<string, string>; timeoutMs: number; accept: string },
+    init: { body?: FormData | string; headers?: Record<string, string>; timeoutMs: number; accept: string; anonymous?: boolean },
     consume: (response: Response) => Promise<T>,
   ): Promise<T> {
+    // Only POST /accounts is anonymous. Every other request must carry a key, and an anonymous one must not.
+    if (init.anonymous !== true && this.apiKey === undefined) {
+      throw new PsykeApiError({ kind: "config", status: 0, code: "API_KEY_REQUIRED", message: "This request needs an API key." });
+    }
+    const auth: Record<string, string> = init.anonymous === true || this.apiKey === undefined ? {} : { "X-Reseller-API-Key": this.apiKey };
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -229,7 +312,7 @@ export class PsykeClient {
         response = await this.fetchImpl(`${this.baseUrl}${path}`, {
           method,
           headers: {
-            "X-Reseller-API-Key": this.apiKey,
+            ...auth,
             Accept: init.accept,
             "User-Agent": this.userAgent,
             ...init.headers,
@@ -280,12 +363,23 @@ export class PsykeClient {
     }
     let code = `HTTP_${response.status}`;
     let message = response.statusText || `HTTP ${response.status}`;
+    let details: Record<string, unknown> | undefined;
     try {
       const body: unknown = JSON.parse(text);
       if (isRecord(body)) {
         if (typeof body.code === "string" && body.code) code = body.code;
         if (typeof body.message === "string" && body.message) message = body.message;
         else if (typeof body.detail === "string" && body.detail) message = body.detail;
+        // Only these documented extras are passed on; nothing else of an error body is.
+        const extras: Record<string, unknown> = {};
+        for (const field of ["min_topup_usd", "max_topup_usd"] as const) {
+          const value = body[field];
+          if (typeof value === "string" || typeof value === "number") extras[field] = this.redact(String(value)).slice(0, 32);
+        }
+        if (Array.isArray(body.supported_pay_currencies)) {
+          extras.supported_pay_currencies = stringList(body.supported_pay_currencies).map((c) => this.redact(c).slice(0, 32));
+        }
+        if (Object.keys(extras).length > 0) details = extras;
       }
     } catch {
       // Not JSON (for example a proxy error page): keep the status line.
@@ -296,6 +390,7 @@ export class PsykeClient {
       code: this.redact(code).slice(0, 80),
       message: this.redact(message).slice(0, 500),
       retryAfterSeconds: parseRetryAfter(response.headers.get("retry-after"), message),
+      details,
     });
   }
 
@@ -318,6 +413,15 @@ export class PsykeClient {
 
   private getJson(path: string): Promise<Record<string, unknown>> {
     return this.send("GET", path, { timeoutMs: this.timeoutMs, accept: "application/json" }, (r) => this.readJson(r));
+  }
+
+  private postJson(path: string, payload: Record<string, unknown>, anonymous = false): Promise<Record<string, unknown>> {
+    return this.send(
+      "POST",
+      path,
+      { body: JSON.stringify(payload), headers: { "Content-Type": "application/json" }, timeoutMs: this.timeoutMs, accept: "application/json", anonymous },
+      (r) => this.readJson(r),
+    );
   }
 
   private invalid(what: string): PsykeApiError {
@@ -366,6 +470,96 @@ export class PsykeClient {
     return {
       token_balance: String(body.token_balance),
       currency: typeof body.currency === "string" ? body.currency : "USD",
+    };
+  }
+
+  /**
+   * POST /accounts (anonymous: sent without the key header, even when this client has a key).
+   * Creates an account with a zero balance and returns its API key once. There is no idempotency
+   * key: every successful call creates another account. Nothing of a malformed answer is echoed.
+   */
+  async createAccount(clientName?: string): Promise<AccountCreation> {
+    const body = await this.postJson("/accounts", clientName ? { client_name: clientName.slice(0, 64) } : {}, true);
+    if (typeof body.api_key !== "string" || describeKeyProblem(body.api_key) !== null) throw this.invalid("account");
+    return {
+      account_id: String(body.account_id ?? ""),
+      api_key: body.api_key,
+      key_prefix: typeof body.key_prefix === "string" ? body.key_prefix : "",
+      balance: String(body.balance ?? "0.000000"),
+      currency: typeof body.currency === "string" ? body.currency : "USD",
+      min_topup_usd: nullableString(body.min_topup_usd) ?? "",
+      max_topup_usd: nullableString(body.max_topup_usd) ?? "",
+      supported_pay_currencies: stringList(body.supported_pay_currencies),
+    };
+  }
+
+  /** GET /topups/quote. Read-only: an estimate of what a top-up costs in a pay currency. */
+  async quoteTopup(args: { payCurrency: string; usdAmount?: string }): Promise<TopupQuote> {
+    const query = new URLSearchParams({ pay_currency: args.payCurrency });
+    if (args.usdAmount !== undefined) query.set("usd_amount", args.usdAmount);
+    const body = await this.getJson(`/topups/quote?${query.toString()}`);
+    if (typeof body.pay_currency !== "string") throw this.invalid("top-up quote");
+    return {
+      pay_currency: body.pay_currency,
+      usd_amount: nullableString(body.usd_amount),
+      estimated_pay_amount: nullableString(body.estimated_pay_amount),
+      min_topup_usd: nullableString(body.min_topup_usd) ?? "",
+      max_topup_usd: nullableString(body.max_topup_usd) ?? "",
+      amount_allowed: typeof body.amount_allowed === "boolean" ? body.amount_allowed : null,
+    };
+  }
+
+  /**
+   * POST /topups. Creates a payment invoice; no money moves until the user pays it.
+   * There is no idempotency key: a repeat creates a second invoice.
+   */
+  async createTopup(args: { usdAmount: string; payCurrency: string }): Promise<TopupInvoice> {
+    const body = await this.postJson("/topups", { usd_amount: args.usdAmount, pay_currency: args.payCurrency });
+    const topupId = nullableString(body.topup_id);
+    if (topupId === null || typeof body.pay_address !== "string" || body.pay_address === "") throw this.invalid("top-up");
+    return {
+      topup_id: topupId,
+      status: String(body.status ?? ""),
+      usd_amount: String(body.usd_amount ?? ""),
+      pay_currency: String(body.pay_currency ?? ""),
+      pay_amount: nullableString(body.pay_amount),
+      pay_address: body.pay_address,
+      invoice_url: nullableString(body.invoice_url),
+      network: nullableString(body.network),
+      expires_at: nullableString(body.expires_at),
+    };
+  }
+
+  /** GET /topups/{topup_id} */
+  async getTopup(topupId: string): Promise<TopupStatus> {
+    if (!isValidTopupId(topupId)) {
+      throw new PsykeApiError({ kind: "config", status: 0, code: "VALIDATION_ERROR", message: "topup_id must be the id returned by psyke_create_topup." });
+    }
+    const body = await this.getJson(`/topups/${encodeURIComponent(topupId)}`);
+    if (nullableString(body.topup_id) === null || typeof body.status !== "string" || typeof body.credited !== "boolean") throw this.invalid("top-up");
+    return {
+      topup_id: nullableString(body.topup_id) as string,
+      status: body.status,
+      usd_amount: String(body.usd_amount ?? ""),
+      pay_currency: String(body.pay_currency ?? ""),
+      pay_amount: nullableString(body.pay_amount),
+      pay_address: typeof body.pay_address === "string" ? body.pay_address : "",
+      invoice_url: nullableString(body.invoice_url),
+      credited: body.credited,
+      credited_usd: String(body.credited_usd ?? ""),
+      balance: String(body.balance ?? ""),
+      created_at: String(body.created_at ?? ""),
+    };
+  }
+
+  /** POST /accounts/link-code. Issues a single-use code (inside link_url) that attaches the account to a web login. */
+  async createLinkCode(lang?: string): Promise<LinkCode> {
+    const body = await this.postJson("/accounts/link-code", lang ? { lang } : {});
+    if (typeof body.link_url !== "string" || body.link_url === "") throw this.invalid("link code");
+    return {
+      link_url: body.link_url,
+      expires_at: String(body.expires_at ?? ""),
+      expires_in: typeof body.expires_in === "number" && Number.isFinite(body.expires_in) ? body.expires_in : 900,
     };
   }
 

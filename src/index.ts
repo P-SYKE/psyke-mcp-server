@@ -5,11 +5,12 @@
  * stdout carries JSON-RPC only. Everything else (startup line, errors) goes to
  * stderr, and the API key is redacted from all of it.
  */
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 
 import { redactSecrets } from "./client.js";
+import { resolveCredentialsPath } from "./credentials.js";
 import { SERVER_NAME, createServer } from "./server.js";
 
 function logError(message: string): void {
@@ -23,6 +24,17 @@ console.info = toStderr;
 console.debug = toStderr;
 console.warn = toStderr;
 console.error = toStderr;
+
+/** One word for the startup line. The credentials file is only looked at, never opened, here. */
+function describeKeySource(): string {
+  if (process.env.PSYKE_API_KEY?.trim()) return "configured from PSYKE_API_KEY";
+  try {
+    lstatSync(resolveCredentialsPath(process.env));
+    return "credentials file present";
+  } catch {
+    return "not set: keyless tools only until psyke_create_account is used";
+  }
+}
 
 function readVersion(): string {
   try {
@@ -54,8 +66,10 @@ async function main(): Promise<void> {
         "The server takes no other arguments and always serves MCP over stdio.",
         "",
         "Environment:",
-        "  PSYKE_API_KEY        optional; needed for the tools that call the PSYKE API",
-        "  PSYKE_API_BASE_URL   optional; defaults to https://api.p-syke.com/api/reseller",
+        "  PSYKE_API_KEY           optional; API key for the tools that call the PSYKE API",
+        "  PSYKE_CREDENTIALS_FILE  optional; where psyke_create_account saves its key",
+        "                          (default ~/.psyke/credentials.json; PSYKE_API_KEY wins when both exist)",
+        "  PSYKE_API_BASE_URL      optional; defaults to https://api.p-syke.com/api/reseller",
         "",
         "Docs: https://p-syke.com/docs",
       ].join("\n"),
@@ -75,7 +89,7 @@ async function main(): Promise<void> {
 
   const server = createServer({ version });
   await server.connect(new StdioServerTransport());
-  logError(`${SERVER_NAME} ${version} ready on stdio (API key ${process.env.PSYKE_API_KEY?.trim() ? "configured" : "not set: keyless tools only"}).`);
+  logError(`${SERVER_NAME} ${version} ready on stdio (API key ${describeKeySource()}).`);
 }
 
 process.on("uncaughtException", (error) => {

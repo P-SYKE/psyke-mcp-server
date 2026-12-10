@@ -2,51 +2,12 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { FALLBACK_SERVICES } from "../src/catalog.js";
-import type { FetchLike } from "../src/client.js";
 import { LineCollector, MAX_PREVIEW_TOTAL_CHARS, createServer, deriveIdempotencyKey, parseDelimitedLine, readNumberListFile, sniffDelimiter } from "../src/server.js";
-import { COUNTRIES, SERVICES, TEST_KEY, json, mockFetch, uploadedFile, usNumbers } from "./helpers.js";
+import { COUNTRIES, SERVICES, TEST_KEY, connect, json, mockFetch, uploadedFile, usNumbers } from "./helpers.js";
 import type { Route } from "./helpers.js";
-
-interface Called {
-  isError: boolean;
-  text: string;
-  data: any;
-}
-
-async function connect(opts: { key?: string; fetch?: FetchLike; baseUrl?: string } = {}) {
-  const server = createServer({
-    env: { PSYKE_API_KEY: opts.key, PSYKE_API_BASE_URL: opts.baseUrl },
-    fetch: opts.fetch,
-    version: "9.9.9",
-    timeouts: { timeoutMs: 500, uploadTimeoutMs: 500, downloadTimeoutMs: 500 },
-  });
-  const client = new Client({ name: "test-client", version: "1.0.0" });
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(a), client.connect(b)]);
-  const call = async (name: string, args: Record<string, unknown> = {}): Promise<Called> => {
-    let result: any;
-    try {
-      result = await client.callTool({ name, arguments: args });
-    } catch (error) {
-      // Schema violations may surface as protocol errors, depending on the SDK version.
-      return { isError: true, text: String((error as Error).message), data: null };
-    }
-    const text = (result.content as Array<{ type: string; text: string }>).map((c) => c.text).join("\n");
-    let data: any = null;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = null;
-    }
-    return { isError: result.isError === true, text, data };
-  };
-  return { client, call };
-}
 
 const DERIVED_KEY = /^pmcp1-[0-9a-f]{56}$/;
 const ORDER_OK = { order_id: "20260702T034401344985Z", status: "queued", service_code: "tg-active", country: "US", input_count: 2000, cost: "0.800000", wallet_balance_after: "99.200000" };
@@ -70,12 +31,26 @@ afterAll(async () => {
 });
 
 describe("tool registration", () => {
-  it("registers exactly the eight tools with truthful annotations", async () => {
+  it("registers exactly the thirteen tools with truthful annotations", async () => {
     const { client } = await connect();
     const { tools } = await client.listTools();
     const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
     expect(Object.keys(byName).sort()).toEqual(
-      ["psyke_estimate_cost", "psyke_format_e164", "psyke_get_balance", "psyke_get_order", "psyke_get_result", "psyke_list_countries", "psyke_list_services", "psyke_submit_verification"],
+      [
+        "psyke_create_account",
+        "psyke_create_topup",
+        "psyke_estimate_cost",
+        "psyke_format_e164",
+        "psyke_get_balance",
+        "psyke_get_order",
+        "psyke_get_result",
+        "psyke_get_topup",
+        "psyke_link_web_account",
+        "psyke_list_countries",
+        "psyke_list_services",
+        "psyke_submit_verification",
+        "psyke_topup_quote",
+      ],
     );
     for (const tool of tools) {
       expect(tool.description?.length).toBeGreaterThan(40);
@@ -83,9 +58,17 @@ describe("tool registration", () => {
       expect(tool.annotations).toBeDefined();
     }
     expect(byName.psyke_format_e164?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
-    for (const name of ["psyke_estimate_cost", "psyke_list_services", "psyke_list_countries", "psyke_get_balance", "psyke_get_order"]) {
+    for (const name of ["psyke_estimate_cost", "psyke_list_services", "psyke_list_countries", "psyke_get_balance", "psyke_get_order", "psyke_topup_quote", "psyke_get_topup"]) {
       expect(byName[name]?.annotations).toMatchObject({ readOnlyHint: true, destructiveHint: false, openWorldHint: true });
     }
+    // Creating an account or an invoice is not read-only and not idempotent: a repeat creates another one.
+    for (const name of ["psyke_create_account", "psyke_create_topup"]) {
+      expect(byName[name]?.annotations).toMatchObject({ readOnlyHint: false, idempotentHint: false, openWorldHint: true });
+      const schema = byName[name]?.inputSchema as { properties: Record<string, { type?: string }>; required?: string[] };
+      expect(schema.properties.confirm_create?.type).toBe("boolean");
+      expect(schema.required ?? []).not.toContain("confirm_create");
+    }
+    expect(byName.psyke_link_web_account?.annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
     expect(byName.psyke_submit_verification?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true });
     expect(byName.psyke_get_result?.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true, openWorldHint: true });
     const submit = byName.psyke_submit_verification?.inputSchema as { properties: Record<string, { type?: string }>; required?: string[] };
@@ -172,6 +155,10 @@ describe("paid tools without a key", () => {
     ["psyke_submit_verification", { service_code: "tg-active", country: "US", numbers: ["4155552671"], confirm_charge: true }],
     ["psyke_get_order", { order_id: "A1" }],
     ["psyke_get_result", { order_id: "A1" }],
+    ["psyke_topup_quote", { pay_currency: "usdttrc20" }],
+    ["psyke_create_topup", { usd_amount: 20, pay_currency: "usdttrc20", confirm_create: true }],
+    ["psyke_get_topup", { topup_id: "5077125051" }],
+    ["psyke_link_web_account", {}],
   ];
   for (const [name, args] of paid) {
     it(`${name} returns the actionable no-key message and makes no request`, async () => {
@@ -183,6 +170,12 @@ describe("paid tools without a key", () => {
       expect(r.text).toContain("PSYKE_API_KEY");
       expect(r.text).toContain("https://p-syke.com/numbercheck/");
       expect(r.text).toContain("https://p-syke.com/docs");
+      // The instant start is offered first; the website and the env variable stay as the alternative.
+      expect(r.data.error.instant_start).toBe("psyke_create_account");
+      const message: string = r.data.error.message;
+      expect(message.indexOf("psyke_create_account")).toBeGreaterThan(-1);
+      expect(message.indexOf("psyke_create_account")).toBeLessThan(message.indexOf("https://p-syke.com/numbercheck/"));
+      expect(message.indexOf("psyke_create_account")).toBeLessThan(message.indexOf("PSYKE_API_KEY"));
       expect(m.calls).toHaveLength(0);
     });
   }

@@ -3,7 +3,7 @@
   "name": "io.github.P-SYKE/psyke-mcp-server",
   "title": "PSYKE Number Intelligence",
   "description": "Clean phone lists to E.164 offline and run bulk Telegram and WhatsApp registration checks.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "websiteUrl": "https://p-syke.com/numbercheck/",
   "repository": {
     "url": "https://github.com/P-SYKE/psyke-mcp-server",
@@ -13,17 +13,24 @@
     {
       "registryType": "npm",
       "identifier": "psyke-mcp-server",
-      "version": "1.0.0",
+      "version": "1.1.0",
       "transport": {
         "type": "stdio"
       },
       "environmentVariables": [
         {
           "name": "PSYKE_API_KEY",
-          "description": "PSYKE API key (starts with rsl_live_). Optional: psyke_format_e164 and psyke_estimate_cost work without it; the other tools need it.",
+          "description": "PSYKE API key (starts with rsl_live_). Optional: psyke_format_e164 and psyke_estimate_cost work without it, and psyke_create_account can create an account and save its key locally instead.",
           "format": "string",
           "isRequired": false,
           "isSecret": true
+        },
+        {
+          "name": "PSYKE_CREDENTIALS_FILE",
+          "description": "Absolute path of the file where psyke_create_account saves its API key. Defaults to ~/.psyke/credentials.json.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
         },
         {
           "name": "PSYKE_API_BASE_URL",
