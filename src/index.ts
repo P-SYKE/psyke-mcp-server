@@ -38,16 +38,20 @@ function readVersion(): string {
 
 async function main(): Promise<void> {
   const version = readVersion();
-  const flag = process.argv[2];
-  if (flag === "--version" || flag === "-v") {
+  const args = process.argv.slice(2);
+  const flag = args[0];
+  if (args.length === 1 && (flag === "--version" || flag === "-v")) {
     logError(`${SERVER_NAME} ${version}`);
     return;
   }
-  if (flag === "--help" || flag === "-h") {
+  if (args.length === 1 && (flag === "--help" || flag === "-h")) {
     logError(
       [
         `${SERVER_NAME} ${version}`,
         "MCP server for PSYKE Number Intelligence (stdio transport).",
+        "",
+        "Usage: psyke-mcp-server [--version | --help]",
+        "The server takes no other arguments and always serves MCP over stdio.",
         "",
         "Environment:",
         "  PSYKE_API_KEY        optional; needed for the tools that call the PSYKE API",
@@ -56,6 +60,16 @@ async function main(): Promise<void> {
         "Docs: https://p-syke.com/docs",
       ].join("\n"),
     );
+    return;
+  }
+  if (args.length > 0) {
+    // Never start a server the user did not ask for: an unknown flag is an error.
+    logError(
+      args.includes("--http")
+        ? `${SERVER_NAME}: HTTP transport is not available in ${version}; this version serves stdio only. Run it without arguments.`
+        : `${SERVER_NAME}: unrecognized argument "${String(args.length > 1 && /^(--version|-v|--help|-h)$/.test(String(flag)) ? args[1] : flag).slice(0, 40)}". Run it without arguments (stdio), or with --help.`,
+    );
+    process.exitCode = 2;
     return;
   }
 

@@ -123,3 +123,39 @@ export function formatE164(numbers: readonly string[], defaultCountry?: string):
     },
   };
 }
+
+/** Countries for which the PSYKE API applies a stricter rule than "9 or more digits". */
+export const ORDER_COUNTRY_RULES: Readonly<Record<string, string>> = {
+  KR: "mobile numbers only: 8210 followed by 8 digits",
+  RU: "mobile numbers only: 79 followed by 9 digits",
+  US: "1 followed by 10 digits",
+};
+
+/**
+ * Mirrors the number rule the PSYKE API applies to each line of an order
+ * upload, so local counts and estimates match what the server will accept.
+ * Takes the digits of one line and the order country; returns the digits as
+ * the server stores them, or null when the server rejects the line.
+ */
+export function normalizeForOrder(digits: string, country: string): string | null {
+  if (digits === "") return null;
+  let d = digits;
+  switch (country.toUpperCase()) {
+    case "KR":
+      if (d.startsWith("010") && d.length === 11) d = `8210${d.slice(3)}`;
+      else if (d.startsWith("82010") && d.length === 13) d = `8210${d.slice(5)}`;
+      else if (!(d.startsWith("8210") && d.length === 12)) return null;
+      return d;
+    case "RU":
+      if (d.startsWith("89") && d.length === 11) d = `7${d.slice(1)}`;
+      else if (d.startsWith("9") && d.length === 10) d = `7${d}`;
+      else if (!(d.startsWith("79") && d.length === 11)) return null;
+      return d;
+    case "US":
+      if (d.length === 10) d = `1${d}`;
+      else if (!(d.startsWith("1") && d.length === 11)) return null;
+      return d;
+    default:
+      return d.length >= 9 ? d : null;
+  }
+}

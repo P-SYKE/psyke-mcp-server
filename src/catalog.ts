@@ -58,7 +58,8 @@ export function findFallbackService(code: string): ServiceInfo | undefined {
 
 export const INDICATIVE_NOTICE =
   `Indicative estimate from an offline price snapshot dated ${FALLBACK_AS_OF}. ` +
-  "Live prices can differ. Set PSYKE_API_KEY to price against the live catalog. " +
+  "Live prices can differ. Set PSYKE_API_KEY to price against the live catalog; " +
+  "the dry run of psyke_submit_verification then shows the price that will be charged. " +
   `See ${LINKS.product} and ${LINKS.docs}.`;
 
 export const NO_KEY_MESSAGE =

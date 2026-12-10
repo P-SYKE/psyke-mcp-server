@@ -8,7 +8,7 @@
  *   full file only to an explicit, validated `output_path`.
  * - Every piece of text that leaves a tool is passed through the key redactor.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
@@ -32,7 +32,7 @@ import {
 import type { ServiceInfo } from "./catalog.js";
 import { PsykeApiError, PsykeClient, isValidIdempotencyKey, isValidOrderId, redactSecrets } from "./client.js";
 import type { CountryInfo, FetchLike } from "./client.js";
-import { formatE164, toSupportedCountry } from "./e164.js";
+import { ORDER_COUNTRY_RULES, formatE164, normalizeForOrder, toSupportedCountry } from "./e164.js";
 
 export const SERVER_NAME = "psyke-mcp-server";
 
@@ -43,6 +43,10 @@ const MAX_INVALID_EXAMPLES = 100;
 const MAX_PREVIEW_LINE_CHARS = 4000;
 const MAX_PREVIEW_CELL_CHARS = 200;
 const MAX_PREVIEW_COLUMNS = 50;
+/** Upper bound for the whole preview, in characters of JSON. */
+export const MAX_PREVIEW_TOTAL_CHARS = 40_000;
+/** A quoted cell longer than this is treated as an unbalanced quote. */
+const MAX_QUOTED_RECORD_CHARS = 100_000;
 const OUTPUT_EXTENSIONS = new Set([".csv", ".tsv", ".txt"]);
 
 export interface ServerDeps {
@@ -51,8 +55,6 @@ export interface ServerDeps {
   /** fetch implementation (tests inject a mock). Defaults to the global fetch. */
   fetch?: FetchLike;
   version?: string;
-  /** Idempotency-Key generator. Defaults to crypto.randomUUID. */
-  generateIdempotencyKey?: () => string;
   timeouts?: { timeoutMs?: number; uploadTimeoutMs?: number; downloadTimeoutMs?: number };
 }
 
@@ -68,6 +70,9 @@ class ToolInputError extends Error {
 // ---------------------------------------------------------------------------
 // Upstream error mapping
 // ---------------------------------------------------------------------------
+
+const RESULT_UNAVAILABLE_HINT =
+  "The order completed but its result cannot be served. Retrying or polling will not help; contact PSYKE support with the order_id.";
 
 function hintFor(error: PsykeApiError): string {
   if (error.status === 401) {
@@ -96,9 +101,13 @@ function hintFor(error: PsykeApiError): string {
     case "NOT_FOUND":
       return "No order with this id exists for this API key. Use the order_id returned by psyke_submit_verification.";
     case "NOT_READY":
+      // Some API versions answer NOT_READY "Result not available." for an order that is completed but has no result payload.
+      if (/not available/i.test(error.message)) return RESULT_UNAVAILABLE_HINT;
       return "The order has not completed yet. Poll psyke_get_order every 30 to 60 seconds and fetch the result once status is completed.";
     case "RESULT_UNAVAILABLE":
-      return "The order completed but its result cannot be served. Retrying will not help; contact PSYKE support with the order_id.";
+      return RESULT_UNAVAILABLE_HINT;
+    case "OUTPUT_WRITE_FAILED":
+      return "Writing to output_path failed on this machine (disk full or not writable). The API was reachable. Free up space or choose another output_path, then call again.";
     case "ORDER_REF_CONFLICT":
       return "A unique order id could not be allocated and nothing was charged. Submit again with the same idempotency_key.";
     case "TIMEOUT":
@@ -142,13 +151,41 @@ function assertPlainAbsolutePath(value: string, field: string): string {
 export interface NumberListFile {
   bytes: Uint8Array;
   nonEmptyLines: number;
-  /** Unique digit strings of 9 or more digits: a local approximation of what the server accepts. */
+  /** Unique numbers as the server will store them for the order country (see normalizeForOrder). */
   digitStrings: string[];
   duplicates: number;
+  /** Lines with fewer than 9 digits that the server rejects. */
   tooShort: number;
+  /** Lines with 9 or more digits that the server rejects for the order country (KR, RU and US have stricter rules). */
+  rejectedByCountryRules: number;
 }
 
-const PHONE_LINE = /^\+?[\d\s().\-]{1,40}$/;
+/** One phone number: digits with spaces, tabs and the usual punctuation. No other whitespace, so no hidden line breaks. */
+const PHONE_LINE = /^\+?[\d \t().\-]{1,40}$/;
+const MAX_LINE_DIGITS = 17;
+/** The line boundaries of Python's str.splitlines(), which the server uses to split the upload. */
+const PYTHON_LINE_BREAKS = /\r\n|[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]/;
+
+function errnoOf(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === "string" && /^[A-Z0-9_]{1,32}$/.test(code) ? code : "EIO";
+}
+
+/** Prefix of the idempotency keys this server derives; the rest is a SHA-256 of the request. */
+export const DERIVED_KEY_PREFIX = "pmcp1-";
+
+/**
+ * Derives the Idempotency-Key of an order from what the order is: service,
+ * country and the exact bytes that are uploaded. The same request therefore
+ * always carries the same key, even when the caller lost an earlier answer.
+ */
+export function deriveIdempotencyKey(serviceCode: string, country: string, upload: Uint8Array | string): string {
+  const hash = createHash("sha256");
+  hash.update(`psyke-mcp-server/v1\n${serviceCode}\n${country}\n`, "utf8");
+  if (typeof upload === "string") hash.update(upload, "utf8");
+  else hash.update(upload);
+  return `${DERIVED_KEY_PREFIX}${hash.digest("hex").slice(0, 56)}`;
+}
 
 /**
  * Reads a number list safely: absolute path, regular file only (no symlinks,
@@ -156,7 +193,7 @@ const PHONE_LINE = /^\+?[\d\s().\-]{1,40}$/;
  * line must look like a phone number. The last rule keeps an agent from being
  * talked into uploading some other local file.
  */
-export async function readNumberListFile(inputPath: string): Promise<NumberListFile> {
+export async function readNumberListFile(inputPath: string, country: string): Promise<NumberListFile> {
   const resolved = assertPlainAbsolutePath(inputPath, "input_file_path");
   let handle: fs.FileHandle;
   try {
@@ -208,25 +245,28 @@ export async function readNumberListFile(inputPath: string): Promise<NumberListF
   let nonEmpty = 0;
   let duplicates = 0;
   let tooShort = 0;
+  let rejectedByCountryRules = 0;
   let lineNumber = 0;
-  for (const rawLine of text.split("\n")) {
+  for (const rawLine of text.split(PYTHON_LINE_BREAKS)) {
     lineNumber += 1;
     const line = rawLine.trim();
     if (line === "") continue;
     nonEmpty += 1;
     const digits = line.replace(/\D/g, "");
-    if (!PHONE_LINE.test(line) || digits.length === 0) {
+    if (!PHONE_LINE.test(line) || digits.length === 0 || digits.length > MAX_LINE_DIGITS) {
       badCount += 1;
       if (badLines.length < 5) badLines.push(lineNumber);
       continue;
     }
-    if (digits.length < 9) {
-      tooShort += 1;
-    } else if (seen.has(digits)) {
+    const accepted = normalizeForOrder(digits, country);
+    if (accepted === null) {
+      if (digits.length < 9) tooShort += 1;
+      else rejectedByCountryRules += 1;
+    } else if (seen.has(accepted)) {
       duplicates += 1;
     } else {
-      seen.add(digits);
-      digitStrings.push(digits);
+      seen.add(accepted);
+      digitStrings.push(accepted);
     }
   }
   if (badCount > 0) {
@@ -236,7 +276,7 @@ export async function readNumberListFile(inputPath: string): Promise<NumberListF
         `(first at line ${badLines.join(", ")}). The file must contain one phone number per line and nothing else. Nothing was uploaded.`,
     );
   }
-  return { bytes, nonEmptyLines: nonEmpty, digitStrings, duplicates, tooShort };
+  return { bytes, nonEmptyLines: nonEmpty, digitStrings, duplicates, tooShort, rejectedByCountryRules };
 }
 
 export interface OutputTarget {
@@ -320,11 +360,22 @@ async function commitOutput(tempPath: string, out: OutputTarget): Promise<void> 
 // CSV preview helpers
 // ---------------------------------------------------------------------------
 
-/** Collects the first lines of a streamed text file and counts the rest. */
+/**
+ * Collects the first records of a streamed CSV/TSV file and counts the rest.
+ *
+ * A record ends at a newline that is outside double quotes, so a quoted cell
+ * that contains a line break (as Python's csv.writer produces) stays one row.
+ * If a quote never closes, the collector stops trusting quotes and counts
+ * physical lines from there on (`malformedQuotes`).
+ */
 export class LineCollector {
   readonly lines: string[] = [];
   count = 0;
+  malformedQuotes = false;
   private partial = "";
+  /** Characters of the current record, including the part not kept in `partial`. */
+  private recordChars = 0;
+  private inQuotes = false;
   private readonly decoder = new TextDecoder("utf-8");
 
   constructor(private readonly keep: number) {}
@@ -340,19 +391,32 @@ export class LineCollector {
 
   private consume(text: string): void {
     let start = 0;
+    const boundary = /["\n]/g;
     for (;;) {
-      const newline = text.indexOf("\n", start);
-      if (newline === -1) {
+      const match = boundary.exec(text);
+      if (match === null) {
         this.append(text.slice(start));
         return;
       }
-      this.append(text.slice(start, newline));
+      const at = match.index;
+      if (text.charCodeAt(at) === 0x22) {
+        // Quote state is tracked on the whole stream, not on the clipped copy kept for the preview.
+        if (!this.malformedQuotes) this.inQuotes = !this.inQuotes;
+        continue;
+      }
+      if (this.inQuotes) {
+        if (this.recordChars + (at - start) <= MAX_QUOTED_RECORD_CHARS) continue;
+        this.inQuotes = false;
+        this.malformedQuotes = true;
+      }
+      this.append(text.slice(start, at));
       this.emit();
-      start = newline + 1;
+      start = at + 1;
     }
   }
 
   private append(piece: string): void {
+    this.recordChars += piece.length;
     const room = MAX_PREVIEW_LINE_CHARS - this.partial.length;
     if (room > 0) this.partial += piece.slice(0, room);
   }
@@ -360,12 +424,20 @@ export class LineCollector {
   private emit(): void {
     let line = this.partial;
     this.partial = "";
+    this.recordChars = 0;
     if (this.count === 0 && line.charCodeAt(0) === 0xfeff) line = line.slice(1);
     if (line.endsWith("\r")) line = line.slice(0, -1);
     if (line.trim() === "") return;
     this.count += 1;
     if (this.lines.length < this.keep) this.lines.push(line);
   }
+}
+
+/** Picks the cell delimiter from the header line, the way the API does; Content-Type only breaks a tie. */
+export function sniffDelimiter(headerLine: string, contentType: string): string {
+  if (headerLine.includes(",")) return ",";
+  if (headerLine.includes("\t")) return "\t";
+  return contentType.includes("tab-separated") ? "\t" : ",";
 }
 
 /** Splits one CSV (or TSV) line into cells, honouring double quotes. */
@@ -408,10 +480,16 @@ export function createServer(deps: ServerDeps = {}): McpServer {
   const apiKey = (env.PSYKE_API_KEY ?? "").trim();
   const baseUrl = env.PSYKE_API_BASE_URL;
   const version = deps.version ?? "0.0.0";
-  const newIdempotencyKey = deps.generateIdempotencyKey ?? randomUUID;
 
   const redact = (text: string): string => redactSecrets(text, apiKey || undefined);
 
+  /** Like `ok`, but prints each row of `rows` on one line instead of one line per cell. */
+  const okWithCompactRows = (payload: Record<string, unknown>, rowsKey: string, rows: unknown[][]): CallToolResult => {
+    const token = `rows-${randomUUID()}`;
+    const pretty = JSON.stringify({ ...payload, [rowsKey]: token }, null, 2);
+    const body = rows.length === 0 ? "[]" : `[\n${rows.map((r) => `    ${JSON.stringify(r)}`).join(",\n")}\n  ]`;
+    return { content: [{ type: "text", text: redact(pretty.replace(`"${token}"`, () => body)) }] };
+  };
   const ok = (payload: unknown): CallToolResult => ({
     content: [{ type: "text", text: redact(JSON.stringify(payload, null, 2)) }],
   });
@@ -456,7 +534,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         "PSYKE Number Intelligence tools. psyke_format_e164 and psyke_estimate_cost work offline without an API key. " +
         "The other tools need PSYKE_API_KEY. psyke_submit_verification spends prepaid wallet balance: call it without " +
         "confirm_charge first to get a dry-run estimate, show the estimate to the user, and only send confirm_charge: true " +
-        "after the user has approved the charge.",
+        "after the user has approved the charge, passing the idempotency_key and max_cost_usd from the dry run. If a confirmed call times out, repeat it unchanged: the same request always carries the same key and is not charged twice.",
     },
   );
 
@@ -563,7 +641,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
             throw new ToolInputError(
               "UNKNOWN_SERVICE",
               `"${serviceCode}" is not in the offline price snapshot (${FALLBACK_SERVICES.map((s) => s.code).join(", ")}). ` +
-                "Set PSYKE_API_KEY and use psyke_list_services for the live catalog.",
+                "The snapshot is a subset: the live catalog can offer codes that are not in it. Set PSYKE_API_KEY and use psyke_list_services for the live catalog and prices.",
             );
           }
         }
@@ -678,8 +756,11 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         "Submit a bulk verification order from numbers or from input_file_path (a local UTF-8 text file, one number per line, at most 20 MB) " +
         "for a service_code and a country. THIS SPENDS PREPAID WALLET BALANCE: the order is charged the moment it is accepted. " +
         "Without confirm_charge: true the tool sends nothing that can charge and returns a dry-run estimate plus an idempotency_key. " +
-        "Show that estimate to the user, and call again with confirm_charge: true and the same idempotency_key only after the user approves the charge. " +
-        "Reuse the same idempotency_key when retrying after a timeout so the order is not charged twice. " +
+        "Show that estimate to the user, and call again with the same arguments, confirm_charge: true and that idempotency_key only after the user approves the charge. " +
+        "The idempotency_key is derived from the service, the country and the exact number list, so the same request always carries the same key: " +
+        "repeating a call (for example after a timeout) returns the original order (replayed: true) and is not charged twice, " +
+        "and a key from a dry run is refused if the list, service or country changed afterwards. " +
+        "To deliberately order the same list again, pass your own new idempotency_key. " +
         `Minimum ${MIN_ORDER_NUMBERS} valid, unique numbers. Requires PSYKE_API_KEY.`,
       inputSchema: {
         service_code: z.string().min(1).max(64).describe("Service code from psyke_list_services, for example tg-active."),
@@ -701,11 +782,23 @@ export function createServer(deps: ServerDeps = {}): McpServer {
           .min(1)
           .max(MAX_IDEMPOTENCY_KEY_LENGTH)
           .optional()
-          .describe("Up to 64 characters, unique per order. Generated and returned when omitted. Pass the same value again when confirming or retrying."),
+          .describe(
+            "Up to 64 characters. When omitted, the key is derived from service_code, country and the number list, so an identical call always uses the same key. " +
+              "Pass the key from the dry run when confirming or retrying. Pass your own new value only to order an identical list again as a separate, separately charged order.",
+          ),
         confirm_charge: z
           .boolean()
           .optional()
           .describe("Must be exactly true to place and pay for the order. Omitted or false returns a dry-run estimate and charges nothing."),
+        max_cost_usd: z
+          .number()
+          .positive()
+          .max(1_000_000_000)
+          .optional()
+          .describe(
+            "Optional spending ceiling in USD for a confirmed call: the estimated_cost_usd the user approved in the dry run. " +
+              "The order is not sent when the current estimate is higher (the price or the list changed).",
+          ),
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     },
@@ -735,6 +828,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
               `idempotency_key must be 1 to ${MAX_IDEMPOTENCY_KEY_LENGTH} printable ASCII characters with no leading or trailing space.`,
             );
           }
+          // Echoed in every later error of this call, so a caller never loses the key of an earlier attempt.
           idempotencyKey = args.idempotency_key;
         }
 
@@ -742,18 +836,39 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         let digitStrings: string[];
         let localCounts: Record<string, unknown>;
         const warnings: string[] = [];
+        const countryRule = ORDER_COUNTRY_RULES[country];
         if (args.numbers !== undefined) {
           const region = toSupportedCountry(country);
           const formatted = formatE164(args.numbers, region);
-          digitStrings = formatted.valid_e164.map((n) => n.slice(1));
+          // Apply the same per-country rule as the server, so the count, the estimate and the upload agree with it.
+          const seen = new Set<string>();
+          digitStrings = [];
+          let rejected = 0;
+          let merged = 0;
+          for (const e164 of formatted.valid_e164) {
+            const accepted = normalizeForOrder(e164.slice(1), country);
+            if (accepted === null) rejected += 1;
+            else if (seen.has(accepted)) merged += 1;
+            else {
+              seen.add(accepted);
+              digitStrings.push(accepted);
+            }
+          }
           upload = `${digitStrings.join("\n")}\n`;
           localCounts = {
             source: "numbers",
             submitted: formatted.stats.input_count,
-            valid_unique: formatted.stats.valid_unique,
-            duplicates_removed: formatted.stats.duplicates_removed,
+            valid_unique: digitStrings.length,
+            duplicates_removed: formatted.stats.duplicates_removed + merged,
             invalid: formatted.stats.invalid_count,
+            rejected_by_country_rules: rejected,
           };
+          if (rejected > 0) {
+            warnings.push(
+              `${rejected} valid numbers do not match the rule the API applies to ${country} orders (${countryRule ?? "at least 9 digits"}). ` +
+                "The API would reject them, so they were left out of the upload, the count and the estimate.",
+            );
+          }
           if (!region) {
             warnings.push(`Country ${country} has no local formatting rules here, so only numbers written with their country calling code were accepted.`);
           }
@@ -761,7 +876,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
             throw new ToolInputError("FILE_TOO_LARGE", "The number list is larger than 20 MB. Split it into several orders.");
           }
         } else {
-          const file = await readNumberListFile(args.input_file_path as string);
+          const file = await readNumberListFile(args.input_file_path as string, country);
           digitStrings = file.digitStrings;
           upload = file.bytes;
           localCounts = {
@@ -770,7 +885,14 @@ export function createServer(deps: ServerDeps = {}): McpServer {
             valid_unique: file.digitStrings.length,
             duplicates_removed: file.duplicates,
             shorter_than_9_digits: file.tooShort,
+            rejected_by_country_rules: file.rejectedByCountryRules,
           };
+          if (file.rejectedByCountryRules > 0) {
+            warnings.push(
+              `${file.rejectedByCountryRules} lines do not match the rule the API applies to ${country} orders (${countryRule ?? "at least 9 digits"}). ` +
+                "The API will reject them; they are not in the count or the estimate.",
+            );
+          }
           warnings.push(
             "The file is uploaded as it is and normalized by the server for the chosen country. Numbers written without their country calling code may be accepted and billed as they stand; psyke_format_e164 can clean the list first.",
           );
@@ -779,42 +901,49 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         if (localCount < MIN_ORDER_NUMBERS) {
           throw new ToolInputError(
             "MIN_NUMBERS",
-            `Minimum ${MIN_ORDER_NUMBERS} valid numbers required (got ${localCount} after local cleaning). Nothing was sent and nothing was charged.`,
+            `Minimum ${MIN_ORDER_NUMBERS} valid numbers required (got ${localCount} after local cleaning and the API's rules for ${country}).`,
           );
         }
 
-        // 2. Validate service and country against the live catalog (read-only requests).
-        const client = makeClient();
-        const [services, countries] = await Promise.all([client.listServices(), client.listCountries()]);
-        const service = services.find((s) => s.code === serviceCode);
-        if (!service) {
-          throw new ToolInputError("UNKNOWN_SERVICE", `Unknown service_code "${serviceCode}". Live codes: ${services.map((s) => s.code).join(", ")}. Nothing was charged.`);
-        }
-        const countryInfo: CountryInfo | undefined = countries.find((c) => c.code.toUpperCase() === country);
-        if (!countryInfo) {
-          throw new ToolInputError("UNKNOWN_COUNTRY", `Unknown country "${country}". Use psyke_list_countries to find the code. Nothing was charged.`);
-        }
-        if (countryInfo.area_code) {
-          const mismatched = digitStrings.reduce((n, d) => (d.startsWith(countryInfo.area_code) ? n : n + 1), 0);
-          if (mismatched > 0) {
-            warnings.push(
-              `${mismatched} of ${localCount} numbers do not start with calling code ${countryInfo.area_code} of ${country}. ` +
-                "They may be in national format or belong to another country; the server decides which ones it accepts and bills.",
+        // 2. The key. Derived from the request, so an identical call always carries the same key and a
+        //    blind retry replays the original order instead of creating a second one.
+        const derivedKey = deriveIdempotencyKey(serviceCode, country, upload);
+        if (idempotencyKey !== undefined && idempotencyKey.startsWith(DERIVED_KEY_PREFIX) && idempotencyKey !== derivedKey) {
+          if (confirmed) {
+            throw new ToolInputError(
+              "IDEMPOTENCY_KEY_MISMATCH",
+              "This idempotency_key was issued for a different request: the number list, service_code or country is not the one it was derived from. " +
+                "Call again without confirm_charge to get a new dry run for the current arguments, and show the user the new estimate.",
             );
           }
+          warnings.push("The idempotency_key passed in belongs to a different number list, service_code or country. A new key was issued for this request.");
+          idempotencyKey = derivedKey;
         }
-        const estimate = {
-          count: localCount,
-          price_per_number_usd: service.price_per_number,
-          estimated_cost_usd: formatUsd(localCount * service.price_per_number),
-          currency: "USD",
-          note: "Local estimate. The server counts valid, unique numbers itself and charges its own input_count multiplied by the live price.",
-        };
-        idempotencyKey ??= newIdempotencyKey();
-        if (!isValidIdempotencyKey(idempotencyKey)) throw new ToolInputError("INTERNAL_ERROR", "Could not generate a valid idempotency key.");
+        idempotencyKey ??= derivedKey;
+        const client = makeClient();
 
         // 3. The guard: without confirm_charge === true nothing is posted.
         if (!confirmed) {
+          // Read-only catalog checks, so the user sees a validated service, country and live price.
+          const [services, countries] = await Promise.all([client.listServices(), client.listCountries()]);
+          const service = services.find((s) => s.code === serviceCode);
+          if (!service) {
+            throw new ToolInputError("UNKNOWN_SERVICE", `Unknown service_code "${serviceCode}". Live codes: ${services.map((s) => s.code).join(", ")}.`);
+          }
+          const countryInfo: CountryInfo | undefined = countries.find((c) => c.code.toUpperCase() === country);
+          if (!countryInfo) {
+            throw new ToolInputError("UNKNOWN_COUNTRY", `Unknown country "${country}". Use psyke_list_countries to find the code.`);
+          }
+          if (countryInfo.area_code) {
+            const mismatched = digitStrings.reduce((n, d) => (d.startsWith(countryInfo.area_code) ? n : n + 1), 0);
+            if (mismatched > 0) {
+              warnings.push(
+                `${mismatched} of ${localCount} numbers do not start with calling code ${countryInfo.area_code} of ${country}. ` +
+                  "They may be in national format or belong to another country; the server decides which ones it accepts and bills.",
+              );
+            }
+          }
+          const estimatedCost = formatUsd(localCount * service.price_per_number);
           let wallet: Record<string, unknown>;
           try {
             const balance = await client.getBalance();
@@ -834,31 +963,76 @@ export function createServer(deps: ServerDeps = {}): McpServer {
             service: { code: service.code, name: service.name, platform: service.platform },
             country: countryInfo,
             local_counts: localCounts,
-            estimate,
+            estimate: {
+              count: localCount,
+              price_per_number_usd: service.price_per_number,
+              estimated_cost_usd: estimatedCost,
+              currency: "USD",
+              note: "Local estimate. The server counts valid, unique numbers itself and charges its own input_count multiplied by the live price.",
+            },
             wallet,
             idempotency_key: idempotencyKey,
             warnings,
             next_step:
               "Nothing was submitted. Show this estimate to the user. Only after the user approves the charge, call psyke_submit_verification again " +
-              `with the same service_code, country and numbers or input_file_path, plus confirm_charge: true and idempotency_key: "${idempotencyKey}".`,
+              `with the same service_code, country and numbers or input_file_path, plus confirm_charge: true, idempotency_key: "${idempotencyKey}" ` +
+              `and max_cost_usd: ${Number(estimatedCost)}. The key only works for exactly this request. ` +
+              "If an order with this key already exists (the same list was ordered before), the API returns that order instead of a new one; " +
+              "to order the same list again, pass a new idempotency_key of your own.",
           });
         }
 
-        // 4. Confirmed: the one request that charges the wallet.
+        // 4. Confirmed. The API checks the key for a replay before anything else and validates service and
+        //    country itself, so no catalog request stands between a retry and the POST. The one exception
+        //    is the price check the caller asked for with max_cost_usd.
+        if (args.max_cost_usd !== undefined) {
+          const services = await client.listServices();
+          const service = services.find((s) => s.code === serviceCode);
+          if (!service) {
+            throw new ToolInputError("UNKNOWN_SERVICE", `Unknown service_code "${serviceCode}". Live codes: ${services.map((s) => s.code).join(", ")}.`);
+          }
+          const current = localCount * service.price_per_number;
+          if (current > args.max_cost_usd + 1e-9) {
+            throw new ToolInputError(
+              "COST_ABOVE_MAX",
+              `The current estimate is ${formatUsd(current)} USD (${localCount} numbers at ${service.price_per_number} USD), which is above max_cost_usd ${args.max_cost_usd}. ` +
+                "Call again without confirm_charge and show the user the new estimate.",
+            );
+          }
+        }
+
+        // The one request that charges the wallet.
         postStarted = true;
         const order = await client.createOrder({ serviceCode, country, file: upload, idempotencyKey });
         const replayed = order.replayed === true;
+        const failedReplay = replayed && order.status === "failed";
         if (replayed) {
           warnings.unshift(
             "REPLAYED: an order with this idempotency_key already existed, so the original order was returned and nothing new was charged. " +
               "The arguments of this call were not used.",
           );
+          if (failedReplay) {
+            warnings.push(
+              "The original order FAILED and was refunded. No new order was created, and none will be created with this idempotency_key. " +
+                "To submit the list again, call with a new idempotency_key of your own (after the user approves a new charge).",
+            );
+          }
           if (order.service_code !== serviceCode || order.country.toUpperCase() !== country) {
             warnings.push(
               `The original order differs from this request (original: ${order.service_code}, ${order.country}, ${order.input_count} numbers). ` +
                 "To place a different order, use a new idempotency_key.",
             );
           }
+        }
+        if (order.input_count !== localCount) {
+          warnings.push(
+            replayed
+              ? `The original order has ${order.input_count} numbers; this request has ${localCount} after local cleaning. They may be different lists.`
+              : `The server accepted and billed ${order.input_count} numbers; the local count was ${localCount}. The charged amount is order.cost.`,
+          );
+        }
+        if (!replayed && args.max_cost_usd !== undefined && Number.parseFloat(order.cost) > args.max_cost_usd + 1e-9) {
+          warnings.push(`The charged cost ${order.cost} USD is above max_cost_usd ${args.max_cost_usd}: the server counted more numbers than the local estimate. Tell the user.`);
         }
         return ok({
           dry_run: false,
@@ -868,10 +1042,28 @@ export function createServer(deps: ServerDeps = {}): McpServer {
           idempotency_key: idempotencyKey,
           local_counts: localCounts,
           warnings,
-          next_step: `Poll psyke_get_order with order_id "${order.order_id}" every 30 to 60 seconds. When status is completed, call psyke_get_result once. A failed order is refunded.`,
+          next_step: failedReplay
+            ? "Nothing is running. Tell the user the earlier order failed and was refunded (psyke_get_order shows the failure message), and ask before submitting again with a new idempotency_key."
+            : `Poll psyke_get_order with order_id "${order.order_id}" every 30 to 60 seconds. When status is completed, call psyke_get_result once. A failed order is refunded.`,
         });
       } catch (error) {
-        if (!postStarted) return failure(error, { charged: false, order_created: false });
+        if (!postStarted) {
+          if (!confirmed) return failure(error, { charged: false, order_created: false });
+          // A confirmed call that stopped before its POST. This call charged nothing, but the key is stable,
+          // so an earlier call with the same key (one that timed out, for example) may have created the order.
+          // Do not state "charged: false" about the order as a whole.
+          return failure(error, {
+            charged_by_this_call: false,
+            order_created_by_this_call: false,
+            earlier_attempt_with_this_key: "not_checked",
+            ...(idempotencyKey !== undefined ? { idempotency_key: idempotencyKey } : {}),
+            next_step:
+              "This call stopped before sending an order, so it charged nothing itself. It did not check whether an earlier call with the same " +
+              "idempotency_key (for example one that timed out) created an order. If there was such a call, do not report the order as not charged and do not switch to a new key: " +
+              "fix the problem reported in error and call again with the original arguments, confirm_charge: true and the same idempotency_key. " +
+              "The API then returns the original order (replayed: true) or places it once.",
+          });
+        }
         // The POST was sent. Whether it charged depends on how it failed.
         // Only an error object produced by the API itself proves that nothing was charged. A 4xx or 5xx
         // without an API code (a proxy page, for example) says nothing about what the origin did.
@@ -893,14 +1085,13 @@ export function createServer(deps: ServerDeps = {}): McpServer {
       }
     },
   );
-
   // -- psyke_get_order ------------------------------------------------------
   server.registerTool(
     "psyke_get_order",
     {
       title: "Get order status",
       description:
-        "Poll one order: status (queued, running, completed or failed), input and result counts, timestamps and the failure message. " +
+        "Poll one order: status (draft, queued, running, completed or failed; completed and failed are final), input and result counts, timestamps and the failure message. " +
         "Poll every 30 to 60 seconds until status is completed or failed. A failed order is refunded. Requires PSYKE_API_KEY.",
       inputSchema: {
         order_id: z.string().min(1).max(64).describe("The order_id returned by psyke_submit_verification."),
@@ -936,7 +1127,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
     {
       title: "Get order result (preview, optional save to file)",
       description:
-        `Fetch the result of a completed order. Returns the total row count, the byte size, the column names and a preview of the first rows only (preview_rows, default ${DEFAULT_PREVIEW_ROWS}, maximum ${MAX_PREVIEW_ROWS}); ` +
+        `Fetch the result of a completed order. Returns the total row count, the byte size, the column names and a preview of the first rows only (preview_rows, default ${DEFAULT_PREVIEW_ROWS}, maximum ${MAX_PREVIEW_ROWS}, and at most about ${MAX_PREVIEW_TOTAL_CHARS} characters); ` +
         "the full file is never placed in the conversation. To keep the full file, pass output_path (an absolute path ending in .csv, .tsv or .txt in an existing directory). " +
         "An existing file is never replaced unless overwrite is true. Before completion the API answers NOT_READY: poll psyke_get_order instead. Requires PSYKE_API_KEY.",
       inputSchema: {
@@ -967,8 +1158,13 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         const client = makeClient();
 
         if (out) {
-          tempPath = path.join(out.directory, `.${path.basename(out.target)}.${randomUUID()}.part`);
-          tempHandle = await fs.open(tempPath, "wx", 0o600);
+          const candidate = path.join(out.directory, `.${path.basename(out.target)}.${randomUUID()}.part`);
+          try {
+            tempHandle = await fs.open(candidate, "wx", 0o600);
+          } catch (error) {
+            throw new ToolInputError("OUTPUT_NOT_WRITABLE", `The directory of output_path is not writable (${errnoOf(error)}). Nothing was downloaded.`);
+          }
+          tempPath = candidate;
         }
         const collector = new LineCollector(previewRows + 1);
         const handle = tempHandle;
@@ -986,36 +1182,65 @@ export function createServer(deps: ServerDeps = {}): McpServer {
 
         let savedTo: string | null = null;
         if (out && tempHandle && tempPath) {
-          await tempHandle.close();
-          tempHandle = undefined;
-          await commitOutput(tempPath, out);
+          try {
+            await tempHandle.close();
+            tempHandle = undefined;
+            await commitOutput(tempPath, out);
+          } catch (error) {
+            if (error instanceof ToolInputError) throw error;
+            throw new ToolInputError("OUTPUT_WRITE_FAILED", `The result was downloaded but could not be saved to output_path (${errnoOf(error)}).`);
+          }
           tempPath = undefined;
           savedTo = out.target;
         }
 
-        const delimiter = download.contentType.includes("tab-separated") ? "\t" : ",";
         const header = collector.lines[0];
+        const delimiter = sniffDelimiter(header ?? "", download.contentType);
         const columns = header !== undefined ? parseDelimitedLine(header, delimiter) : [];
-        const preview = collector.lines.slice(1, previewRows + 1).map((line) => parseDelimitedLine(line, delimiter));
         const totalRows = Math.max(0, collector.count - 1);
-        return ok({
-          order_id: orderId,
-          content_type: download.contentType,
-          suggested_file_name: download.fileName,
-          total_bytes: download.totalBytes,
-          total_rows: totalRows,
-          columns,
-          preview_rows_returned: preview.length,
-          preview_truncated: totalRows > preview.length,
+        // The preview is capped by rows and by total size, so a wide file cannot flood the conversation.
+        const preview: string[][] = [];
+        let previewChars = 0;
+        let budgetReached = false;
+        for (const record of collector.lines.slice(1, previewRows + 1)) {
+          const row = parseDelimitedLine(record, delimiter);
+          const size = JSON.stringify(row).length;
+          if (preview.length > 0 && previewChars + size > MAX_PREVIEW_TOTAL_CHARS) {
+            budgetReached = true;
+            break;
+          }
+          preview.push(row);
+          previewChars += size;
+        }
+        const notices: string[] = [];
+        if (totalRows > preview.length) {
+          notices.push(
+            savedTo
+              ? `Preview only: ${preview.length} of ${totalRows} rows are shown. The full file was saved to saved_to.`
+              : `Preview only: ${preview.length} of ${totalRows} rows are shown. Pass output_path to save the full file to disk.`,
+          );
+        } else {
+          notices.push("All rows are shown.");
+        }
+        if (budgetReached) notices.push(`The preview was cut at about ${MAX_PREVIEW_TOTAL_CHARS} characters because the rows are wide.`);
+        if (collector.malformedQuotes) notices.push("The file has an unbalanced double quote, so from that point rows were counted by physical line.");
+        return okWithCompactRows(
+          {
+            order_id: orderId,
+            content_type: download.contentType,
+            suggested_file_name: download.fileName,
+            total_bytes: download.totalBytes,
+            total_rows: totalRows,
+            columns,
+            preview_rows_returned: preview.length,
+            preview_truncated: totalRows > preview.length,
+            preview: [],
+            saved_to: savedTo,
+            notice: notices.join(" "),
+          },
+          "preview",
           preview,
-          saved_to: savedTo,
-          notice:
-            totalRows > preview.length
-              ? savedTo
-                ? `Preview only: ${preview.length} of ${totalRows} rows are shown. The full file was saved to saved_to.`
-                : `Preview only: ${preview.length} of ${totalRows} rows are shown. Pass output_path to save the full file to disk.`
-              : "All rows are shown.",
-        });
+        );
       } catch (error) {
         return failure(error);
       } finally {

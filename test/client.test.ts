@@ -228,6 +228,19 @@ describe("configuration guards", () => {
     }
   });
 
+  it("reports a failing local sink as OUTPUT_WRITE_FAILED, not as a network error", async () => {
+    const m = mockFetch({ "GET /orders/A1/result": () => new Response("phone\n1\n2\n", { headers: { "content-type": "text/csv" } }) });
+    const client = new PsykeClient({ apiKey: TEST_KEY, fetch: m.fetch });
+    const error = await caught(
+      client.downloadResult("A1", () => {
+        throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+      }),
+    );
+    expect(error).toMatchObject({ kind: "local_io", code: "OUTPUT_WRITE_FAILED", status: 0 });
+    expect(error.message).toContain("ENOSPC");
+    expect(error.message).not.toMatch(/reach the PSYKE API/);
+  });
+
   it("accepts only https base URLs (http for loopback) without credentials", () => {
     expect(resolveBaseUrl(undefined)).toBe(BASE);
     expect(resolveBaseUrl("  ")).toBe(BASE);

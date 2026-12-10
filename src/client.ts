@@ -57,7 +57,7 @@ export interface ResultDownload {
   totalBytes: number;
 }
 
-export type ErrorKind = "http" | "timeout" | "network" | "invalid_response" | "config";
+export type ErrorKind = "http" | "timeout" | "network" | "invalid_response" | "config" | "local_io";
 
 export class PsykeApiError extends Error {
   readonly kind: ErrorKind;
@@ -473,7 +473,20 @@ export class PsykeClient {
                 message: "The result is larger than 1 GiB; download it with the HTTP API directly.",
               });
             }
-            await onChunk(value);
+            try {
+              await onChunk(value);
+            } catch (error) {
+              // The caller's sink failed (for example a full disk). This is a local problem, not a network one.
+              await reader.cancel().catch(() => undefined);
+              if (error instanceof PsykeApiError) throw error;
+              const errno = (error as { code?: unknown }).code;
+              throw new PsykeApiError({
+                kind: "local_io",
+                status: 0,
+                code: "OUTPUT_WRITE_FAILED",
+                message: `The result could not be written to the local file (${typeof errno === "string" ? errno : "EIO"}). The download was stopped.`,
+              });
+            }
           }
         }
         return {
