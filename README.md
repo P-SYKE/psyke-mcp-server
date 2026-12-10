@@ -138,7 +138,7 @@ Failed orders are refunded by the API.
 - **The key is saved before the tool answers, and is never printed.** The server first checks that the credentials file can be written, then asks for the account, then writes the file. If the write still fails after the account exists, the result says so in capital letters, the key is written to a new `0600` file in the system temp directory instead, and the result names that file and how to move it into place. Calling `psyke_create_account` again then saves the same key and creates no second account.
 - **A lost answer is reported as unknown.** If the connection drops while the account is being created, the tool says that an account may or may not exist. Such an account is empty and its key was never delivered, so trying again is harmless. The same holds for an invoice: no money moves until you pay.
 - **No automatic retries.** Neither request is repeated by the server. Each confirmed call that succeeds creates one more account or invoice.
-- **A top-up is credited when `credited` is true.** `psyke_get_topup` decides on that field and not on the payment status.
+- **A top-up is credited when `credited` is true.** `psyke_get_topup` decides on that field and not on the payment status. When only part of the payment arrived, `credited_usd` is less than `usd_amount` and the tool says the top-up is partly credited.
 
 ## Safety behaviour of `psyke_get_result`
 

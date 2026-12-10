@@ -639,6 +639,14 @@ describe("key resolution", () => {
     // The existing file is not replaced by an account on the other API either.
     const create = await call("psyke_create_account", { confirm_create: true });
     expect(create.data.error.code).toBe("ACCOUNT_ALREADY_CONFIGURED");
+    // It does not claim that the saved key works here.
+    expect(create.data.error.message).not.toMatch(/other tools work/);
+    expect(create.data.error.message).toContain(other);
+    expect(create.data.configured).toMatchObject({ usable_with_current_base_url: false, api_base_url: BASE, current_api_base_url: other });
+    expect(create.data.next_step).toMatch(/PSYKE_CREDENTIALS_FILE/);
+    const dry = await call("psyke_create_account");
+    expect(dry.data.next_step).toMatch(/CREDENTIALS_BASE_URL_MISMATCH/);
+    expect(dry.data.next_step).not.toMatch(/the other tools work now/);
     expect(m.calls).toHaveLength(0);
 
     // The same file works again for the URL it was issued by, written with or without a trailing slash.
@@ -878,7 +886,7 @@ describe("top-ups", () => {
     expect(waiting.next_step).toMatch(/^Not credited\. No payment has been seen yet/);
 
     const credited = await poll({ status: "finished", credited: true, credited_usd: "25.00", balance: "25.000000" });
-    expect(credited).toMatchObject({ credited: true, credited_usd: "25.00", balance: "25.000000", is_final: true });
+    expect(credited).toMatchObject({ credited: true, fully_credited: true, credited_usd: "25.00", balance: "25.000000", is_final: true });
     expect(credited.next_step).toMatch(/^Credited: 25\.00 USD was added and the wallet balance is 25\.000000 USD/);
 
     // "finished" alone is not a credit.
@@ -886,7 +894,16 @@ describe("top-ups", () => {
     expect(finishedNotCredited.is_final).toBe(false);
     expect(finishedNotCredited.next_step).toMatch(/^Not credited yet\..*Do not pay again/);
     // A credit counts whatever the status says.
-    expect((await poll({ status: "partially_paid", credited: true, credited_usd: "10.00", balance: "10.000000" })).next_step).toMatch(/^Credited: 10\.00 USD/);
+    expect((await poll({ status: "waiting", credited: true, credited_usd: "25.00", balance: "25.000000" })).next_step).toMatch(/^Credited: 25\.00 USD/);
+    // A payment that arrived in part is credited in part: that is not the end, and it is not reported as the full amount.
+    const partial = await poll({ status: "partially_paid", credited: true, credited_usd: "10.00", balance: "10.000000" });
+    expect(partial).toMatchObject({ credited: true, fully_credited: false, credited_usd: "10.00", is_final: false });
+    expect(partial.next_step).toMatch(/^Partly credited: 10\.00 of 25\.00 USD was added/);
+    expect(partial.next_step).not.toMatch(/Stop polling/);
+    const partialEnded = await poll({ status: "expired", credited: true, credited_usd: "10.00", balance: "10.000000" });
+    expect(partialEnded).toMatchObject({ fully_credited: false, is_final: true });
+    expect(partialEnded.next_step).toMatch(/nothing more will be added/);
+    expect(waiting.fully_credited).toBe(false);
 
     for (const status of ["confirming", "confirmed", "sending"]) expect((await poll({ status })).next_step).toMatch(/being confirmed/);
     expect((await poll({ status: "partially_paid" })).next_step).toMatch(/Less than the invoice amount/);

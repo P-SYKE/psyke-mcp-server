@@ -9,7 +9,7 @@ Instant start: a first-time user can create an account, top up and run a check w
 - `psyke_create_account`: creates a PSYKE account and saves its API key to a local credentials file. It explains first and creates only with `confirm_create: true`. The key is never returned or logged; the result holds `account_id` and `key_prefix`.
 - `psyke_topup_quote`: estimates a top-up in a pay currency and reports the minimum and maximum top-up.
 - `psyke_create_topup`: creates a crypto invoice for a USD amount. Without `confirm_create: true` it only returns a quote. Creating an invoice moves no money.
-- `psyke_get_topup`: polls a top-up and reports `credited`, `credited_usd`, `balance` and `status`.
+- `psyke_get_topup`: polls a top-up and reports `credited`, `credited_usd`, `fully_credited`, `balance` and `status`.
 - `psyke_link_web_account`: returns a one-time link that attaches the account to a web login, which is the way to keep the account reachable if the credentials file is lost.
 - Credentials file `~/.psyke/credentials.json` (directory `0700`, file `0600`, written through a temp file and never replaced once it exists). `PSYKE_CREDENTIALS_FILE` overrides the location.
 

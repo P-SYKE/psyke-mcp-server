@@ -1465,6 +1465,8 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         let configured: Record<string, unknown> | undefined;
         let reveal: Record<string, string> | undefined;
         let blocker: unknown;
+        /** The saved key belongs to another base URL: it is configured, but this server will not use it as set up now. */
+        let otherBaseUrl = false;
         if (envKey) {
           configured = { key_source: "PSYKE_API_KEY environment variable" };
         } else {
@@ -1474,12 +1476,20 @@ export function createServer(deps: ServerDeps = {}): McpServer {
               knownKeys.add(stored.api_key);
               const shown = displayKeyPrefix(stored.api_key, stored.key_prefix);
               if (shown !== null) reveal = { [prefixToken]: shown };
+              let issuedBy: string | null;
+              try {
+                issuedBy = resolveBaseUrl(stored.base_url);
+              } catch {
+                issuedBy = null;
+              }
+              otherBaseUrl = issuedBy !== apiBase;
               configured = {
                 key_source: "credentials file",
                 credentials_file: file,
                 account_id: stored.account_id || null,
                 key_prefix: shown !== null ? prefixToken : null,
                 api_base_url: stored.base_url,
+                ...(otherBaseUrl ? { usable_with_current_base_url: false, current_api_base_url: apiBase } : {}),
               };
             }
           } catch (error) {
@@ -1568,9 +1578,12 @@ export function createServer(deps: ServerDeps = {}): McpServer {
                 requests_made: 0,
                 already_configured: true,
                 configured,
-                next_step:
-                  "An API key is already configured, so there is nothing to create: the other tools work now (psyke_get_balance shows the wallet). " +
-                  "With confirm_create: true this tool would refuse with ACCOUNT_ALREADY_CONFIGURED.",
+                next_step: otherBaseUrl
+                  ? `A credentials file already exists, for an account at ${String(configured.api_base_url)}. This server is set to ${apiBase}, so that key is not used and the tools that need a key refuse (CREDENTIALS_BASE_URL_MISMATCH). ` +
+                    "The file is never replaced, so with confirm_create: true this tool would refuse with ACCOUNT_ALREADY_CONFIGURED. " +
+                    `Remove PSYKE_API_BASE_URL (or set it back) to use the saved account, or set ${CREDENTIALS_ENV} to another absolute path to create a separate account for this API.`
+                  : "An API key is already configured, so there is nothing to create: the other tools work now (psyke_get_balance shows the wallet). " +
+                    "With confirm_create: true this tool would refuse with ACCOUNT_ALREADY_CONFIGURED.",
               },
               reveal,
             );
@@ -1614,14 +1627,18 @@ export function createServer(deps: ServerDeps = {}): McpServer {
               error: {
                 code: "ACCOUNT_ALREADY_CONFIGURED",
                 http_status: null,
-                message:
-                  "An API key is already configured, so no account was created and no request was made. The other tools work with the configured key.",
+                message: otherBaseUrl
+                  ? `A credentials file with the key of an account at ${String(configured.api_base_url)} already exists, so no account was created and no request was made. ` +
+                    `That key is not used while this server is set to ${apiBase}, and the file is never replaced.`
+                  : "An API key is already configured, so no account was created and no request was made. The other tools work with the configured key.",
                 retry_after_seconds: null,
               },
               account_created: false,
               requests_made: 0,
               configured,
-              next_step: envKey
+              next_step: otherBaseUrl
+                ? `Remove PSYKE_API_BASE_URL (or set it back) to use the saved account. To create a separate account for ${apiBase}, set ${CREDENTIALS_ENV} to another absolute path and call again; do not delete credentials_file, it holds the only copy of that key.`
+                : envKey
                 ? "Use the configured account. To create a separate one, remove PSYKE_API_KEY from this MCP server's configuration, restart the client and call again."
                 : "Use the configured account. To create a separate one, first move credentials_file somewhere safe (it holds the only copy of that account's key; do not delete it while the account has a balance), then call again.",
             },
@@ -1926,7 +1943,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
     {
       title: "Get top-up status",
       description:
-        "Poll one top-up: whether the wallet was credited (credited, the deciding field), credited_usd, the wallet balance and the payment status " +
+        "Poll one top-up: whether the wallet was credited (credited, the deciding field), credited_usd (it can be less than usd_amount when only part of the payment arrived), the wallet balance and the payment status " +
         "(waiting, confirming, confirmed, sending, partially_paid, finished, failed, refunded, expired or canceled). " +
         "Decide on credited, not on status. Poll about once a minute after the user has paid. Requires an API key.",
       inputSchema: {
@@ -1941,8 +1958,19 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         const topupId = args.topup_id.trim();
         if (!isValidTopupId(topupId)) throw new ToolInputError("VALIDATION_ERROR", "topup_id must be the id returned by psyke_create_topup.");
         const topup = await makeClient(auth.key).getTopup(topupId);
+        // A payment that arrives in parts is credited in parts: credited is then true while more can still follow.
+        const creditedUsd = Number.parseFloat(topup.credited_usd);
+        const invoiceUsd = Number.parseFloat(topup.usd_amount);
+        const fullyCredited = !topup.credited ? false : Number.isFinite(creditedUsd) && Number.isFinite(invoiceUsd) ? creditedUsd >= invoiceUsd : null;
+        const ended = TOPUP_ENDED.has(topup.status);
         let nextStep: string;
-        if (topup.credited) {
+        if (topup.credited && fullyCredited === false) {
+          nextStep =
+            `Partly credited: ${topup.credited_usd} of ${topup.usd_amount} USD was added and the wallet balance is ${topup.balance} USD. ` +
+            (ended
+              ? `This top-up is over (${topup.status}), so nothing more will be added by it. Do not send more money to its address; create a new invoice with psyke_create_topup to add more.`
+              : "Less than the invoice amount has arrived so far. The rest is credited if it arrives; poll again in about a minute, or continue with the current balance. Do not create another invoice for the same payment.");
+        } else if (topup.credited) {
           nextStep =
             `Credited: ${topup.credited_usd} USD was added and the wallet balance is ${topup.balance} USD. Stop polling. ` +
             "Continue with psyke_estimate_cost and psyke_submit_verification.";
@@ -1967,10 +1995,11 @@ export function createServer(deps: ServerDeps = {}): McpServer {
           topup_id: topup.topup_id,
           credited: topup.credited,
           credited_usd: topup.credited_usd,
+          fully_credited: fullyCredited,
           balance: topup.balance,
           currency: "USD",
           status: topup.status,
-          is_final: topup.credited || TOPUP_ENDED.has(topup.status),
+          is_final: ended || (topup.credited && fullyCredited !== false),
           usd_amount: topup.usd_amount,
           pay_currency: topup.pay_currency,
           pay_amount: topup.pay_amount,
