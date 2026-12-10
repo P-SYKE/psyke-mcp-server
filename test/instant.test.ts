@@ -236,6 +236,16 @@ describe("client: instant start endpoints", () => {
   });
 });
 
+describe("client: throttled account creation", () => {
+  it("reports Retry-After of a throttled POST /accounts and does not retry", async () => {
+    const m = mockFetch({ "POST /accounts": () => json({ message: "Request was throttled.", code: "throttled", is_error: true }, 429, { "retry-after": "42" }) });
+    const error = await new PsykeClient({ fetch: m.fetch }).createAccount("psyke-mcp-server").catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(PsykeApiError);
+    expect(error).toMatchObject({ kind: "http", status: 429, code: "throttled", retryAfterSeconds: 42 });
+    expect(m.calls).toHaveLength(1);
+  });
+});
+
 describe("psyke_create_account", () => {
   // Everything the process writes while a test runs. The key must not be in any of it.
   let written: string[];
@@ -455,10 +465,38 @@ describe("psyke_create_account", () => {
       expect(m.calls).toHaveLength(1);
       expect(await exists(file)).toBe(false);
     }
+    const limit = mockFetch({ "POST /accounts": () => json({ code: "IP_ACCOUNT_LIMIT", message: "Too many accounts from this address." }, 429) });
+    const limited = await (await connect({ fetch: limit.fetch, credentialsFile: credsPath() })).call("psyke_create_account", { confirm_create: true });
+    expect(limited.data.error.hint).toMatch(/last 24 hours/);
+    expect(limited.data.error.hint).toMatch(/do not keep retrying/);
     const validation = mockFetch({ "POST /accounts": () => json({ code: "VALIDATION_ERROR", message: "client_name must be a string." }, 400) });
     const r = await (await connect({ fetch: validation.fetch, credentialsFile: credsPath() })).call("psyke_create_account", { confirm_create: true });
     expect(r.data.error.code).toBe("VALIDATION_ERROR");
     expect(r.data.account_created).toBe(false);
+  });
+
+  it("surfaces a throttled POST /accounts with retry_after_seconds, creates nothing and does not retry", async () => {
+    const withHeader = mockFetch({
+      "POST /accounts": () => json({ message: "Request was throttled. Expected available in 23 seconds.", code: "throttled", is_error: true }, 429, { "retry-after": "23" }),
+    });
+    const file = credsPath();
+    const r = await (await connect({ fetch: withHeader.fetch, credentialsFile: file })).call("psyke_create_account", { confirm_create: true });
+    expect(r.isError).toBe(true);
+    expect(r.data.error).toMatchObject({ code: "throttled", http_status: 429, retry_after_seconds: 23 });
+    expect(r.data.error.hint).toMatch(/Wait at least 23 seconds/);
+    expect(r.data.error.hint).toMatch(/do not retry in a loop/);
+    expect(r.data.error.hint).toContain("https://p-syke.com/numbercheck/");
+    expect(r.data).toMatchObject({ account_created: false, key_saved: false });
+    expect(withHeader.calls).toHaveLength(1);
+    expect(await exists(file)).toBe(false);
+
+    // No Retry-After header and no number in the message: still a clear wait, never a loop.
+    const bare = mockFetch({ "POST /accounts": () => json({ message: "Request was throttled.", code: "throttled", is_error: true }, 429) });
+    const b = await (await connect({ fetch: bare.fetch, credentialsFile: credsPath() })).call("psyke_create_account", { confirm_create: true });
+    expect(b.data.error).toMatchObject({ code: "throttled", http_status: 429, retry_after_seconds: null });
+    expect(b.data.error.hint).toMatch(/Wait at least a minute/);
+    expect(b.data.account_created).toBe(false);
+    expect(bare.calls).toHaveLength(1);
   });
 
   it("says so loudly and saves to a 0600 fallback file when the credentials file cannot be written after the account exists", async () => {
@@ -699,6 +737,21 @@ describe("key resolution", () => {
     expect(r.data.error).toMatchObject({ code: "authentication_failed", http_status: 401 });
     expect(r.data.error.hint).toContain(file);
     expect(r.text).not.toContain(FILE_KEY);
+    // How to recover: a replacement key from the website goes into PSYKE_API_KEY, which wins over the file.
+    expect(r.data.error.hint).toMatch(/linked to a web account/);
+    expect(r.data.error.hint).toMatch(/create a replacement key there and set it as PSYKE_API_KEY/);
+    expect(r.data.error.hint).toMatch(/takes precedence over the file/);
+    expect(r.data.error.hint).toMatch(/move the credentials file away/);
+    expect(r.data.error.hint).toContain("https://p-syke.com/");
+    expect(m.calls).toHaveLength(1);
+  });
+
+  it("keeps the PSYKE_API_KEY hint when the rejected key came from the environment", async () => {
+    const m = mockFetch({ "GET /balance": () => json({ message: "invalid api key", code: "authentication_failed", is_error: true }, 401) });
+    const r = await (await connect({ key: TEST_KEY, fetch: m.fetch })).call("psyke_get_balance");
+    expect(r.data.error.hint).toMatch(/Check PSYKE_API_KEY/);
+    expect(r.data.error.hint).not.toMatch(/credentials file/);
+    expect(r.text).not.toContain(TEST_KEY);
   });
 });
 
@@ -805,7 +858,7 @@ describe("top-ups", () => {
       [400, { code: "AMOUNT_TOO_LOW", message: "Minimum top-up amount is $15.", min_topup_usd: "15.00" }, /below the minimum top-up/],
       [400, { code: "AMOUNT_TOO_HIGH", message: "Maximum top-up amount is $10000.", max_topup_usd: "10000.00" }, /above the maximum top-up/],
       [400, { code: "UNSUPPORTED_CURRENCY", message: "Unsupported pay_currency.", supported_pay_currencies: ["usdttrc20", "btc"] }, /supported_pay_currencies/],
-      [429, { code: "TOO_MANY_OPEN_TOPUPS", message: "Too many unpaid top-ups were created in the last hour. Pay an existing one or retry later." }, /Pay one of the existing invoices/],
+      [429, { code: "TOO_MANY_OPEN_TOPUPS", message: "Too many unpaid top-ups were created in the last hour. Pay an existing one or retry later." }, /Pay one of the existing invoices \(psyke_get_topup/],
       [400, { code: "PAYMENT_REJECTED", message: "The payment could not be created for this currency and amount." }, /Try a larger usd_amount or another pay_currency/],
       [502, { code: "PAYMENT_UNAVAILABLE", message: "Unable to create the payment right now. Please retry." }, /Try again in a minute/],
     ];
@@ -837,6 +890,76 @@ describe("top-ups", () => {
         expect(r.data.invoice_created).toBe(false);
       }
     }
+  });
+
+  it("TOO_MANY_OPEN_TOPUPS says to pay or wait for an existing invoice, for every cause, and never to keep creating", async () => {
+    const messages = [
+      "Too many unpaid top-ups were created in the last hour. Pay an existing one or retry later.",
+      "This account has 3 unpaid top-ups from the last 24 hours. Pay an existing one.",
+      "Another top-up request for this account is in progress.",
+    ];
+    for (const message of messages) {
+      const m = mockFetch({ "POST /topups": () => json({ code: "TOO_MANY_OPEN_TOPUPS", message }, 429) });
+      const r = await (await connect({ key: TEST_KEY, fetch: m.fetch })).call("psyke_create_topup", { usd_amount: 25, pay_currency: "usdttrc20", confirm_create: true });
+      expect(r.isError).toBe(true);
+      expect(r.data.error).toMatchObject({ code: "TOO_MANY_OPEN_TOPUPS", http_status: 429, message });
+      const hint: string = r.data.error.hint;
+      expect(hint).toMatch(/last hour and the last 24 hours/);
+      expect(hint).toMatch(/another top-up request for this account is still in progress/);
+      expect(hint).toMatch(/Do not keep creating invoices/);
+      expect(hint).toMatch(/cannot be cancelled/);
+      expect(hint).toMatch(/psyke_get_topup/);
+      expect(hint).toMatch(/one at a time/);
+      expect(hint).not.toMatch(/wait up to an hour/);
+      expect(r.data).toMatchObject({ invoice_created: false, money_moved: false });
+      expect(r.text).not.toContain(TEST_KEY);
+      expect(m.calls).toHaveLength(1);
+    }
+  });
+
+  it("warns before and after creating an invoice not to create invoices that will not be paid", async () => {
+    const m = mockFetch({ "GET /topups/quote": () => json(QUOTE_OK), "POST /topups": () => json(TOPUP_OK, 201) });
+    const { client, call } = await connect({ key: TEST_KEY, fetch: m.fetch });
+    const tools = (await client.listTools()).tools;
+    const description = tools.find((t) => t.name === "psyke_create_topup")?.description ?? "";
+    expect(description).toMatch(/only when the user is going to pay it/);
+    expect(description).toMatch(/cannot be cancelled/);
+    expect(description).toMatch(/TOO_MANY_OPEN_TOPUPS/);
+    const dry = await call("psyke_create_topup", { usd_amount: 25, pay_currency: "usdttrc20" });
+    expect(dry.data.next_step).toMatch(/do not create one the user will not pay/);
+    const made = await call("psyke_create_topup", { usd_amount: 25, pay_currency: "usdttrc20", confirm_create: true });
+    expect(made.data.next_step).toMatch(/every 30 to 60 seconds/);
+    expect(made.data.next_step).toMatch(/Do not create another invoice for this payment/);
+  });
+
+  it("psyke_get_topup tells callers that polling faster than the server refreshes is pointless", async () => {
+    let status: Record<string, unknown> = TOPUP_STATUS;
+    const m = mockFetch({ "GET /topups/5077125051": () => json(status) });
+    const { client, call } = await connect({ key: TEST_KEY, fetch: m.fetch });
+    const description = (await client.listTools()).tools.find((t) => t.name === "psyke_get_topup")?.description ?? "";
+    expect(description).toMatch(/every 30 to 60 seconds/);
+    expect(description).toMatch(/at most once every 5 seconds/);
+    expect(description).toMatch(/Keep polling a top-up the user says they paid/);
+
+    const waiting = await call("psyke_get_topup", { topup_id: "5077125051" });
+    expect(waiting.data.is_final).toBe(false);
+    expect(waiting.data.poll_interval).toMatch(/every 30 to 60 seconds/);
+    expect(waiting.data.poll_interval).toMatch(/at most once every 5 seconds/);
+    expect(waiting.data.next_step).toMatch(/30 to 60 seconds/);
+    expect(waiting.text).not.toMatch(/about a minute/);
+
+    status = { ...TOPUP_STATUS, status: "confirming" };
+    const confirming = await call("psyke_get_topup", { topup_id: "5077125051" });
+    expect(confirming.data.next_step).toMatch(/Poll again in 30 to 60 seconds/);
+    expect(confirming.data.poll_interval).toBeDefined();
+
+    status = { ...TOPUP_STATUS, status: "finished", credited: true, credited_usd: "25.00", balance: "25.000000" };
+    const done = await call("psyke_get_topup", { topup_id: "5077125051" });
+    expect(done.data.is_final).toBe(true);
+    expect(done.data.poll_interval).toBeUndefined();
+    expect(done.data.next_step).toMatch(/Stop polling/);
+    // One request per call: the server never polls by itself.
+    expect(m.calls).toHaveLength(3);
   });
 
   it("surfaces a throttled 429 with Retry-After and a rejected key, and never retries by itself", async () => {
@@ -935,6 +1058,12 @@ describe("psyke_link_web_account", () => {
     expect(r.data).toMatchObject({ link_url: LINK.link_url, expires_at: LINK.expires_at, expires_in_seconds: 900, single_use: true });
     expect(r.data.instructions).toMatch(/while signed in at https:\/\/p-syke\.com\//);
     expect(r.data.instructions).toMatch(/works once and expires in 15 minutes/);
+    // An account links once, to one web user: nothing may say otherwise.
+    expect(r.data.instructions).toMatch(/links once, to one web user/);
+    expect(r.data.next_step).toMatch(/No further link can be issued after that/);
+    expect(r.data.next_step).toMatch(/expired or was lost before it was used/);
+    expect(r.text).not.toMatch(/also belongs/);
+    expect(r.text).not.toMatch(/Anyone who opens it/);
     expect(m.calls[0]?.url).toBe(`${BASE}/accounts/link-code`);
     expect(m.calls[0]?.method).toBe("POST");
     expect(JSON.parse(String(m.calls[0]?.body))).toEqual({});
@@ -945,6 +1074,61 @@ describe("psyke_link_web_account", () => {
     const bad = await call("psyke_link_web_account", { lang: "../../x" });
     expect(bad.isError).toBe(true);
     expect(m.calls).toHaveLength(2);
+  });
+
+  it("describes linking as once, to one web user, with the original key only", async () => {
+    const { client } = await connect({ key: TEST_KEY, fetch: mockFetch({}).fetch });
+    const description = (await client.listTools()).tools.find((t) => t.name === "psyke_link_web_account")?.description ?? "";
+    expect(description).toMatch(/links once, to exactly one web user/);
+    expect(description).toMatch(/ALREADY_LINKED/);
+    expect(description).toMatch(/LINK_KEY_NOT_ALLOWED/);
+    expect(description).toMatch(/while it is unused or expired, a new call gives a new link/);
+  });
+
+  it("maps ALREADY_LINKED: no more links, manage the account on the website", async () => {
+    const m = mockFetch({
+      "POST /accounts/link-code": () => json({ code: "ALREADY_LINKED", message: "This account is already linked to a web account and is managed at the website." }, 409),
+    });
+    const file = credsPath();
+    await writeCreds(file);
+    const r = await (await connect({ fetch: m.fetch, credentialsFile: file })).call("psyke_link_web_account");
+    expect(r.isError).toBe(true);
+    expect(r.data.error).toMatchObject({ code: "ALREADY_LINKED", http_status: 409 });
+    expect(r.data.error.hint).toMatch(/already linked to a web account/);
+    expect(r.data.error.hint).toMatch(/links once, to one web user/);
+    expect(r.data.error.hint).toMatch(/no further link can be issued/);
+    expect(r.data.error.hint).toContain("https://p-syke.com/");
+    expect(r.data.error.hint).not.toMatch(/call .* again/i);
+    expect(r.data.link_created).toBe(false);
+    expect(r.text).not.toContain(FILE_KEY);
+    expect(m.calls).toHaveLength(1);
+  });
+
+  it("maps LINK_KEY_NOT_ALLOWED: only the key psyke_create_account saved can link", async () => {
+    const refused = () => json({ code: "LINK_KEY_NOT_ALLOWED", message: "Only the API key created with this account can request a link code." }, 409);
+    // A key from PSYKE_API_KEY (made on the website, or a replacement): say how to get back to the original key.
+    const viaEnv = mockFetch({ "POST /accounts/link-code": refused });
+    const r = await (await connect({ key: TEST_KEY, fetch: viaEnv.fetch })).call("psyke_link_web_account");
+    expect(r.isError).toBe(true);
+    expect(r.data.error).toMatchObject({ code: "LINK_KEY_NOT_ALLOWED", http_status: 409 });
+    expect(r.data.error.hint).toMatch(/Only the API key that psyke_create_account originally saved/);
+    expect(r.data.error.hint).toMatch(/created on the website or a replacement key/);
+    expect(r.data.error.hint).toMatch(/it comes from PSYKE_API_KEY/);
+    expect(r.data.error.hint).toMatch(/remove PSYKE_API_KEY/);
+    expect(r.data.error.hint).toContain("https://p-syke.com/");
+    expect(r.data.link_created).toBe(false);
+    expect(r.text).not.toContain(TEST_KEY);
+    expect(viaEnv.calls).toHaveLength(1);
+
+    // A key from the credentials file: nothing about PSYKE_API_KEY to remove.
+    const viaFile = mockFetch({ "POST /accounts/link-code": refused });
+    const file = credsPath();
+    await writeCreds(file);
+    const f = await (await connect({ fetch: viaFile.fetch, credentialsFile: file })).call("psyke_link_web_account");
+    expect(f.data.error.code).toBe("LINK_KEY_NOT_ALLOWED");
+    expect(f.data.error.hint).not.toMatch(/remove PSYKE_API_KEY/);
+    expect(f.data.link_created).toBe(false);
+    expect(f.text).not.toContain(FILE_KEY);
   });
 
   it("maps NOT_INSTANT_ACCOUNT and a lost answer", async () => {

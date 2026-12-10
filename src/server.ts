@@ -98,7 +98,13 @@ type HintOverride = (error: PsykeApiError) => string | undefined;
 function hintFor(error: PsykeApiError, origin?: KeyOrigin): string {
   if (error.status === 401) {
     if (origin?.source === "file" && origin.file) {
-      return `The API key saved in ${origin.file} was rejected. The file may be damaged or the key revoked. See ${LINKS.product} and ${LINKS.docs}.`;
+      return (
+        `The API key saved in ${origin.file} was rejected. The key may have been revoked or replaced, or the file may be damaged. PSYKE cannot send a key again. ` +
+        `If this account was linked to a web account, sign in at https://p-syke.com/, create a replacement key there and set it as PSYKE_API_KEY in this MCP server's configuration ` +
+        "(PSYKE_API_KEY takes precedence over the file; restart the server after setting it), or move the credentials file away once it is no longer needed. " +
+        "If the account was never linked, it cannot be recovered: move the credentials file away and call psyke_create_account for a new, separate account. " +
+        `See ${LINKS.product} and ${LINKS.docs}.`
+      );
     }
     return `The API key was rejected. Check PSYKE_API_KEY in this MCP server's configuration. See ${LINKS.product} and ${LINKS.docs}.`;
   }
@@ -130,7 +136,7 @@ function hintFor(error: PsykeApiError, origin?: KeyOrigin): string {
     case "ORDER_REF_CONFLICT":
       return "A unique order id could not be allocated and nothing was charged. Submit again with the same idempotency_key.";
     case "IP_ACCOUNT_LIMIT":
-      return `Too many accounts were created from this network address, so no account was created. Use the account you already have, try again later, or create an account and a key on the website: ${LINKS.product}`;
+      return `Too many accounts were created from this network address, so no account was created. Use the account you already have, or wait: the limit counts the last 24 hours, so do not keep retrying. Or create an account and a key on the website: ${LINKS.product}`;
     case "DAILY_ACCOUNT_CAP":
       return `The daily limit for accounts created this way is reached, so no account was created. Try again tomorrow, or create an account and a key on the website now: ${LINKS.product}`;
     case "ACCOUNT_UNAVAILABLE":
@@ -142,7 +148,12 @@ function hintFor(error: PsykeApiError, origin?: KeyOrigin): string {
     case "UNSUPPORTED_CURRENCY":
       return "This pay_currency is not accepted. Use one of supported_pay_currencies. No invoice was created and no money moved.";
     case "TOO_MANY_OPEN_TOPUPS":
-      return "Too many unpaid top-ups were created in the last hour. No new invoice was created. Pay one of the existing invoices (psyke_get_topup shows it) or wait up to an hour.";
+      return (
+        "No new invoice was created and no money moved. Either this account has too many unpaid top-ups (the limit counts the last hour and the last 24 hours), " +
+        "or another top-up request for this account is still in progress. Do not keep creating invoices: an invoice cannot be cancelled, and each unpaid one counts against the limit. " +
+        "Pay one of the existing invoices (psyke_get_topup with its topup_id shows the address and amount again), or wait until the unpaid ones are older than the limit window (up to 24 hours). " +
+        "Create top-ups one at a time."
+      );
     case "PAYMENT_REJECTED":
       return "The payment provider refused this currency and amount, often because the amount is too small for that coin. No invoice was created and no money moved. Try a larger usd_amount or another pay_currency.";
     case "PAYMENT_UNAVAILABLE":
@@ -151,6 +162,20 @@ function hintFor(error: PsykeApiError, origin?: KeyOrigin): string {
       return "The payment provider could not give a quote right now. Nothing was created. Try again in a minute.";
     case "NOT_INSTANT_ACCOUNT":
       return "This API key belongs to an account that was created on the website, so it is already managed by its web login at https://p-syke.com/. Only accounts created with psyke_create_account can be linked this way.";
+    case "ALREADY_LINKED":
+      return (
+        `This account is already linked to a web account, so no link was created and nothing changed. An account links once, to one web user, and no further link can be issued. ` +
+        `The user signs in at https://p-syke.com/ to manage the account. The API key in use keeps working.`
+      );
+    case "LINK_KEY_NOT_ALLOWED":
+      return (
+        "No link was created. Only the API key that psyke_create_account originally saved for this account can request a link. " +
+        "The key in use is another key of the same account, for example one created on the website or a replacement key" +
+        (origin?.source === "env"
+          ? " (it comes from PSYKE_API_KEY). If the original key is still in the credentials file, remove PSYKE_API_KEY from this MCP server's configuration, restart and call again. "
+          : ". ") +
+        `If the account is already managed from the website, sign in at https://p-syke.com/ instead.`
+      );
     case "TIMEOUT":
       return "The request timed out. Try again later.";
     case "NETWORK_ERROR":
@@ -186,7 +211,7 @@ function errorPayload(error: PsykeApiError, origin?: KeyOrigin, override?: HintO
 const RECOVERY_WARNING =
   "The API key is stored only in the credentials file on this machine. PSYKE keeps no copy it can send again, so if that file is lost " +
   "the account and its balance cannot be reached any more, unless the account was linked to a web account first. " +
-  "Link it with psyke_link_web_account, ideally before topping up.";
+  "Link it with psyke_link_web_account, ideally before topping up. Linking works once, to one web account, and only with this original key.";
 
 /** A top-up amount as the API wants it: a positive USD amount with at most 2 decimal places. */
 function usdAmountString(amount: number): string {
@@ -213,6 +238,8 @@ function displayKeyPrefix(key: string, prefix: string): string | null {
 
 const TOPUP_IN_PROGRESS = new Set(["confirming", "confirmed", "sending", "finished"]);
 const TOPUP_ENDED = new Set(["failed", "refunded", "expired", "canceled"]);
+const TOPUP_POLL_NOTE =
+  "Poll every 30 to 60 seconds. The payment provider is asked at most once every 5 seconds per top-up, so polling faster returns the same stored answer.";
 
 // ---------------------------------------------------------------------------
 // Local file helpers
@@ -1427,10 +1454,19 @@ export function createServer(deps: ServerDeps = {}): McpServer {
     accountCalls = result.catch(() => undefined);
     return result;
   };
-  const accountHints: HintOverride = (error) =>
-    error.status === 404
-      ? `Creating an account from here is not available on this API right now. No account was created. Create an account and a key on the website instead: ${LINKS.product} , then set PSYKE_API_KEY in this MCP server's configuration.`
-      : undefined;
+  const accountHints: HintOverride = (error) => {
+    if (error.status === 404) {
+      return `Creating an account from here is not available on this API right now. No account was created. Create an account and a key on the website instead: ${LINKS.product} , then set PSYKE_API_KEY in this MCP server's configuration.`;
+    }
+    if (error.status === 429 && error.code === "throttled") {
+      const wait = error.retryAfterSeconds !== undefined ? `Wait at least ${error.retryAfterSeconds} seconds` : "Wait at least a minute";
+      return (
+        `Too many account requests came from this network address in a short time, so no account was created. ${wait} before calling psyke_create_account again, ` +
+        `and do not retry in a loop: refused requests count too. Or create an account and a key on the website: ${LINKS.product}`
+      );
+    }
+    return undefined;
+  };
 
   server.registerTool(
     "psyke_create_account",
@@ -1801,7 +1837,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
             next_step:
               "The request may or may not have reached the server, so an account may or may not exist. If one exists it is empty and its key was never received, " +
               "so nobody can use it and nothing is lost: no money was involved. Calling psyke_create_account with confirm_create: true again is harmless: " +
-              "it creates a new, empty account and saves its key.",
+              "it creates a new, empty account and saves its key. Try once, not in a loop: account requests are rate limited per network address.",
           },
           accountHints,
         );
@@ -1855,7 +1891,9 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         "Creating the invoice moves no money by itself: the user pays it from their own wallet, and this server cannot send payments. " +
         "Without confirm_create: true the tool only returns a quote (dry run) and creates nothing. Show the quote to the user and call again with confirm_create: true after the user approves. " +
         "The result gives pay_address, pay_amount, pay_currency and network: the user must send exactly that currency on that network. " +
-        "There is no idempotency: each confirmed call that succeeds creates another invoice. Requires an API key.",
+        "There is no idempotency: each confirmed call that succeeds creates another invoice. " +
+        "Create an invoice only when the user is going to pay it: an invoice cannot be cancelled, and unpaid invoices count against a limit (TOO_MANY_OPEN_TOPUPS) " +
+        "that blocks new ones for up to 24 hours. To pay an invoice that already exists, read it again with psyke_get_topup instead of creating another. Requires an API key.",
       inputSchema: {
         usd_amount: z.number().positive().max(1_000_000).describe("USD to add to the wallet, at most 2 decimal places."),
         pay_currency: z.string().min(1).max(32).describe("Currency to pay in, a code from supported_pay_currencies, for example usdttrc20."),
@@ -1888,7 +1926,8 @@ export function createServer(deps: ServerDeps = {}): McpServer {
             next_step:
               quote.amount_allowed === false
                 ? `Nothing was created. ${usdAmount} USD is outside the allowed range (${quote.min_topup_usd} to ${quote.max_topup_usd} USD). Ask the user for an amount inside it.`
-                : "Nothing was created. Show this quote to the user. Only after the user approves, call psyke_create_topup again with the same usd_amount and pay_currency plus confirm_create: true.",
+                : "Nothing was created. Show this quote to the user. Only after the user approves and intends to pay, call psyke_create_topup again with the same usd_amount and pay_currency plus confirm_create: true. " +
+                  "An invoice cannot be cancelled and unpaid invoices count against a limit, so do not create one the user will not pay.",
           });
         }
 
@@ -1920,7 +1959,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
           note: "Creating this invoice moved no money. Nothing is credited until the user sends the payment from their own wallet and it is confirmed. This server cannot send payments.",
           next_step:
             `Show pay_address, pay_amount, pay_currency, network and the warning to the user exactly as given. After the user has paid, call psyke_get_topup with topup_id "${invoice.topup_id}" ` +
-            "about once a minute until credited is true.",
+            "every 30 to 60 seconds until credited is true. Do not create another invoice for this payment: read this one again with psyke_get_topup.",
         });
       } catch (error) {
         if (!postStarted) return failure(error, { invoice_created: false, money_moved: false });
@@ -1931,7 +1970,8 @@ export function createServer(deps: ServerDeps = {}): McpServer {
           money_moved: false,
           next_step:
             "The request may or may not have reached the server, so an invoice may or may not exist. No money has moved either way: an invoice is only a request for payment, " +
-            "and an unpaid one simply expires. No payment address was received, so there is nothing to pay. Calling psyke_create_topup again creates a new invoice; pay only an invoice whose address this tool returned.",
+            "and an unpaid one simply expires. No payment address was received, so there is nothing to pay. Calling psyke_create_topup again creates a new invoice; pay only an invoice whose address this tool returned. " +
+            "Try again once, not repeatedly: an invoice that was created counts against the limit of unpaid top-ups even though its id was not received.",
         });
       }
     },
@@ -1945,7 +1985,8 @@ export function createServer(deps: ServerDeps = {}): McpServer {
       description:
         "Poll one top-up: whether the wallet was credited (credited, the deciding field), credited_usd (it can be less than usd_amount when only part of the payment arrived), the wallet balance and the payment status " +
         "(waiting, confirming, confirmed, sending, partially_paid, finished, failed, refunded, expired or canceled). " +
-        "Decide on credited, not on status. Poll about once a minute after the user has paid. Requires an API key.",
+        "Decide on credited, not on status. Poll every 30 to 60 seconds after the user has paid: the payment provider is asked at most once every 5 seconds per top-up, " +
+        "so polling faster only returns the same stored answer. Keep polling a top-up the user says they paid, even days later: this poll is what gets a late payment credited. Requires an API key.",
       inputSchema: {
         topup_id: z.string().min(1).max(64).describe("The topup_id returned by psyke_create_topup."),
       },
@@ -1963,13 +2004,14 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         const invoiceUsd = Number.parseFloat(topup.usd_amount);
         const fullyCredited = !topup.credited ? false : Number.isFinite(creditedUsd) && Number.isFinite(invoiceUsd) ? creditedUsd >= invoiceUsd : null;
         const ended = TOPUP_ENDED.has(topup.status);
+        const isFinal = ended || (topup.credited && fullyCredited !== false);
         let nextStep: string;
         if (topup.credited && fullyCredited === false) {
           nextStep =
             `Partly credited: ${topup.credited_usd} of ${topup.usd_amount} USD was added and the wallet balance is ${topup.balance} USD. ` +
             (ended
               ? `This top-up is over (${topup.status}), so nothing more will be added by it. Do not send more money to its address; create a new invoice with psyke_create_topup to add more.`
-              : "Less than the invoice amount has arrived so far. The rest is credited if it arrives; poll again in about a minute, or continue with the current balance. Do not create another invoice for the same payment.");
+              : "Less than the invoice amount has arrived so far. The rest is credited if it arrives; poll again in 30 to 60 seconds, or continue with the current balance. Do not create another invoice for the same payment.");
         } else if (topup.credited) {
           nextStep =
             `Credited: ${topup.credited_usd} USD was added and the wallet balance is ${topup.balance} USD. Stop polling. ` +
@@ -1977,9 +2019,9 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         } else if (topup.status === "waiting") {
           nextStep =
             "Not credited. No payment has been seen yet. If the user has not paid, they send exactly pay_amount of pay_currency to pay_address (invoice_url shows the same details). " +
-            "If they have paid, the transfer is not visible yet: poll again in about a minute.";
+            "If they have paid, the transfer is not visible yet: poll again in 30 to 60 seconds.";
         } else if (TOPUP_IN_PROGRESS.has(topup.status)) {
-          nextStep = "Not credited yet. A payment was seen and is being confirmed. Do not pay again. Poll again in about a minute; the wallet is credited when credited becomes true.";
+          nextStep = "Not credited yet. A payment was seen and is being confirmed. Do not pay again. Poll again in 30 to 60 seconds; the wallet is credited when credited becomes true.";
         } else if (topup.status === "partially_paid") {
           nextStep =
             "Not credited. Less than the invoice amount has arrived. Do not create another invoice for the same payment. " +
@@ -1989,7 +2031,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
             `Not credited, and this top-up is over (${topup.status}). Do not send money to its address. To add balance, create a new invoice with psyke_create_topup. ` +
             "If the user did pay this invoice, contact PSYKE support with this topup_id.";
         } else {
-          nextStep = "Not credited yet. Poll again in about a minute.";
+          nextStep = "Not credited yet. Poll again in 30 to 60 seconds.";
         }
         return ok({
           topup_id: topup.topup_id,
@@ -1999,13 +2041,14 @@ export function createServer(deps: ServerDeps = {}): McpServer {
           balance: topup.balance,
           currency: "USD",
           status: topup.status,
-          is_final: ended || (topup.credited && fullyCredited !== false),
+          is_final: isFinal,
           usd_amount: topup.usd_amount,
           pay_currency: topup.pay_currency,
           pay_amount: topup.pay_amount,
           pay_address: topup.pay_address,
           invoice_url: topup.invoice_url,
           created_at: topup.created_at,
+          ...(isFinal ? {} : { poll_interval: TOPUP_POLL_NOTE }),
           next_step: nextStep,
         });
       } catch (error) {
@@ -2022,10 +2065,12 @@ export function createServer(deps: ServerDeps = {}): McpServer {
     {
       title: "Link the account to a web account",
       description:
-        "Get a one-time link that attaches an account made with psyke_create_account to a web login at p-syke.com. " +
+        "Get a one-time link that attaches an account made with psyke_create_account to one web login at p-syke.com. " +
         "This is the recovery path: once linked, the account and its balance stay reachable from the website even if the local credentials file is lost. " +
-        "The user opens link_url in a browser while signed in at p-syke.com. The link is single use and expires after 15 minutes; a new call invalidates an older unused link. " +
-        "Works only for accounts created with psyke_create_account. Requires an API key.",
+        "The user opens link_url in a browser while signed in at p-syke.com. The link is single use and expires after 15 minutes; while it is unused or expired, a new call gives a new link and invalidates the older one. " +
+        "An account links once, to exactly one web user: after the link was used no further link can be issued (ALREADY_LINKED) and the account is managed at https://p-syke.com/ . " +
+        "Works only for accounts created with psyke_create_account, and only with the key that tool saved: a PSYKE_API_KEY created on the website or a replacement key is refused (LINK_KEY_NOT_ALLOWED), " +
+        "so link before replacing the key. Requires an API key.",
       inputSchema: {
         lang: z
           .string()
@@ -2048,17 +2093,18 @@ export function createServer(deps: ServerDeps = {}): McpServer {
           single_use: true,
           instructions:
             `Give link_url to the user. They open it in a browser while signed in at https://p-syke.com/ (they can sign up there first, then open the link). ` +
-            `The link works once and expires in ${minutes} minutes. Anyone who opens it while signed in becomes the owner of this account, so it must not be shared with anyone else.`,
+            `The link works once and expires in ${minutes} minutes. The first signed-in person who opens it becomes the one web owner of this account, for good: the account links once, to one web user, and this cannot be repeated for someone else. So it must not be shared with anyone but the user.`,
           next_step:
-            "After the user has opened the link, the account also belongs to their web account. The saved API key keeps working. " +
-            "If the link expired or was lost, call psyke_link_web_account again for a new one; the older one then stops working.",
+            "After the user has opened the link, the account is linked to that one web account and is managed at https://p-syke.com/ ; the saved API key keeps working. " +
+            "No further link can be issued after that (psyke_link_web_account then answers ALREADY_LINKED). " +
+            "If the link expired or was lost before it was used, call psyke_link_web_account again for a new one; the older one then stops working.",
         });
       } catch (error) {
         const answered = error instanceof PsykeApiError && error.kind === "http" && !error.code.startsWith("HTTP_");
         if (answered) return failure(error, { link_created: false });
         return failure(error, {
           link_created: "unknown",
-          next_step: "No link was received. Calling psyke_link_web_account again is safe: a new link invalidates any older unused one, and nothing else changes.",
+          next_step: "No link was received. Calling psyke_link_web_account again is safe: a new link invalidates any older unused one, and nothing else changes. Linking itself happens once, when the user opens a link.",
         });
       }
     },

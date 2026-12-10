@@ -66,7 +66,7 @@ claude mcp add psyke -- npx -y psyke-mcp-server
 New in 1.1.0. Install the server without a key (leave the `env` block out), then ask your assistant to set you up. It takes three steps:
 
 1. **Create an account.** `psyke_create_account` first explains what it will do and creates nothing. After you agree, it is called with `confirm_create: true`, creates an account with a zero balance and saves the API key on your machine. The key is never shown in the conversation; you see the account id and a short key prefix. No email address or password is asked for.
-2. **Top up.** `psyke_create_topup` first returns a quote. With `confirm_create: true` it creates a crypto invoice and returns the address, the exact amount, the currency and the network. Creating the invoice moves no money: you pay it yourself from your own wallet, in exactly that currency on that network. `psyke_get_topup` then reports when the wallet is credited (`credited: true`). `psyke_topup_quote` shows the minimum (currently 15 USD) and maximum top-up.
+2. **Top up.** `psyke_create_topup` first returns a quote. With `confirm_create: true` it creates a crypto invoice and returns the address, the exact amount, the currency and the network. Creating the invoice moves no money: you pay it yourself from your own wallet, in exactly that currency on that network. `psyke_get_topup` then reports when the wallet is credited (`credited: true`); polling it every 30 to 60 seconds is enough. `psyke_topup_quote` shows the minimum (currently 15 USD) and maximum top-up. **Create an invoice only when you are going to pay it:** an invoice cannot be cancelled, and unpaid invoices count against a limit that blocks new ones for up to 24 hours (see below).
 3. **Run.** The other tools now work with the saved key, with no restart: `psyke_estimate_cost`, then `psyke_submit_verification`.
 
 ### Where the key is kept
@@ -76,11 +76,18 @@ New in 1.1.0. Install the server without a key (leave the `env` block out), then
 - `PSYKE_API_KEY` wins when it is set: the file is then not read at all.
 - The server refuses a credentials file that is a symbolic link or that other users can read, and tells you to run `chmod 600` on it. It never replaces an existing credentials file, and `psyke_create_account` refuses (`ACCOUNT_ALREADY_CONFIGURED`) while a key is configured.
 - **To stop using the account on this machine,** move or delete the file. Delete it only when the balance is spent or the account is linked to a web account (see below), because the file is the only copy of the key.
-- **To switch to another key,** set `PSYKE_API_KEY` (it takes precedence), or move the file away and run `psyke_create_account` again for a new, separate account. This server cannot revoke or re-issue a key. If a key may have been exposed, link the account to a web account first and replace the key from the website.
+- **To switch to another key,** set `PSYKE_API_KEY` (it takes precedence), or move the file away and run `psyke_create_account` again for a new, separate account. This server cannot revoke or re-issue a key. If a key may have been exposed, link the account to a web account first and replace the key from the website. Link before you replace the key: only the key that `psyke_create_account` saved can request the link.
+- **If the saved key is rejected (HTTP 401)** and the account was linked, sign in at https://p-syke.com/ , create a replacement key there and set it as `PSYKE_API_KEY` (it wins over the file; restart the server), or move the credentials file away once you no longer need it. If the account was never linked, the key cannot be sent again.
 
 ### If you lose the file
 
-**PSYKE keeps no copy of the key that it could send you again.** If `credentials.json` is lost and the account is not linked, the account and its balance cannot be reached any more. To prevent that, link the account to a web account, ideally before you top up: `psyke_link_web_account` returns a link that you open in a browser while signed in at https://p-syke.com/ . The link works once, expires after 15 minutes, and makes whoever opens it the owner of the account, so do not share it. After linking, the account and its balance are reachable from the website as well, and the saved key keeps working.
+**PSYKE keeps no copy of the key that it could send you again.** If `credentials.json` is lost and the account is not linked, the account and its balance cannot be reached any more. To prevent that, link the account to a web account, ideally before you top up: `psyke_link_web_account` returns a link that you open in a browser while signed in at https://p-syke.com/ . The link works once, expires after 15 minutes, and makes the first signed-in person who opens it the owner of the account, so do not share it. After linking, the account and its balance are reachable from the website as well, and the saved key keeps working.
+
+Linking has three rules:
+
+- **An account links once, to one web user.** After the link was used, no further link can be issued: `psyke_link_web_account` answers `ALREADY_LINKED`, and the account is managed at https://p-syke.com/ . It cannot be linked to a second person or moved to another web account from here.
+- **While a link is unused or expired, you can ask for a new one.** The older link then stops working.
+- **Only the original key can link.** The key that `psyke_create_account` saved is the only one that can request the link. A `PSYKE_API_KEY` created on the website, or a replacement key, is refused with `LINK_KEY_NOT_ALLOWED`. So link while the original key still exists.
 
 If creating accounts this way is not available, or a limit is reached, the tool says so and points to https://p-syke.com/numbercheck/ , where you can create an account and a key as before.
 
@@ -110,9 +117,9 @@ To use a key from the website, get one from [PSYKE Number Intelligence](https://
 | `psyke_get_result` | Yes | Fetches the result of a completed order as counts plus a preview, and optionally saves the full file to `output_path`. |
 | `psyke_create_account` | No | Creates an account and saves its API key to the credentials file. Explains first; creates only with `confirm_create: true`. Returns `account_id` and `key_prefix`, never the key. |
 | `psyke_topup_quote` | Yes | Estimates what a top-up of `usd_amount` costs in `pay_currency`, with the minimum and maximum top-up. Creates nothing. |
-| `psyke_create_topup` | Yes | Creates a crypto invoice for `usd_amount` in `pay_currency`. Returns a quote first; creates the invoice only with `confirm_create: true`. Moves no money by itself. |
-| `psyke_get_topup` | Yes | Polls a top-up: `credited` (the deciding field), `credited_usd`, `balance` and `status`. |
-| `psyke_link_web_account` | Yes | Returns a one-time link that attaches an account made with `psyke_create_account` to a web login. |
+| `psyke_create_topup` | Yes | Creates a crypto invoice for `usd_amount` in `pay_currency`. Returns a quote first; creates the invoice only with `confirm_create: true`. Moves no money by itself. An invoice cannot be cancelled, so create one only to pay it. |
+| `psyke_get_topup` | Yes | Polls a top-up: `credited` (the deciding field), `credited_usd`, `balance` and `status`. Poll every 30 to 60 seconds. |
+| `psyke_link_web_account` | Yes | Returns a one-time link that attaches an account made with `psyke_create_account` to one web login. An account links once, and only with the key that tool saved. |
 
 "Yes" in the API key column means `PSYKE_API_KEY` or the key saved by `psyke_create_account`.
 
@@ -136,8 +143,11 @@ Failed orders are refunded by the API.
 
 - **Nothing is created without `confirm_create: true`.** Without it, `psyke_create_account` makes no request at all and `psyke_create_topup` only reads a quote. Only the boolean `true` confirms.
 - **The key is saved before the tool answers, and is never printed.** The server first checks that the credentials file can be written, then asks for the account, then writes the file. If the write still fails after the account exists, the result says so in capital letters, the key is written to a new `0600` file in the system temp directory instead, and the result names that file and how to move it into place. Calling `psyke_create_account` again then saves the same key and creates no second account.
-- **A lost answer is reported as unknown.** If the connection drops while the account is being created, the tool says that an account may or may not exist. Such an account is empty and its key was never delivered, so trying again is harmless. The same holds for an invoice: no money moves until you pay.
+- **A lost answer is reported as unknown.** If the connection drops while the account is being created, the tool says that an account may or may not exist. Such an account is empty and its key was never delivered, so trying again once is harmless. The same holds for an invoice: no money moves until you pay, though an invoice that was created still counts against the limit of unpaid top-ups.
 - **No automatic retries.** Neither request is repeated by the server. Each confirmed call that succeeds creates one more account or invoice.
+- **Do not create invoices you will not pay.** There is no way to cancel an invoice. `psyke_create_topup` is refused with `TOO_MANY_OPEN_TOPUPS` when the account has too many unpaid top-ups (the limit counts the last hour and the last 24 hours) or while another top-up request for the same account is still in progress. Then pay an existing invoice (`psyke_get_topup` with its `topup_id` shows the address and amount again) or wait; creating more does not help. Create top-ups one at a time.
+- **Account creation is rate limited.** Requests to create an account are limited per network address, and refused requests count too. On `throttled` the tool returns `retry_after_seconds`; wait that long and do not retry in a loop. `IP_ACCOUNT_LIMIT` counts the last 24 hours.
+- **Polling a top-up faster is pointless.** The payment provider is asked at most once every 5 seconds per top-up, and calls in between return the same stored answer. Poll every 30 to 60 seconds. Keep polling a top-up you have paid, even days later: the poll is what gets a late payment credited.
 - **A top-up is credited when `credited` is true.** `psyke_get_topup` decides on that field and not on the payment status. When only part of the payment arrived, `credited_usd` is less than `usd_amount` and the tool says the top-up is partly credited.
 
 ## Safety behaviour of `psyke_get_result`
@@ -149,7 +159,7 @@ Failed orders are refunded by the API.
 
 ## Errors
 
-API errors come back as tool errors with the API's `code` and `message`, the HTTP status, a short hint and, for rate limits (HTTP 429), `retry_after_seconds`. Codes include `MIN_NUMBERS`, `UNKNOWN_SERVICE`, `UNKNOWN_COUNTRY`, `FILE_TOO_LARGE`, `VALIDATION_ERROR`, `INSUFFICIENT_BALANCE`, `NOT_FOUND`, `NOT_READY` and `throttled`. The account and top-up tools add `ACCOUNT_ALREADY_CONFIGURED`, `IP_ACCOUNT_LIMIT`, `DAILY_ACCOUNT_CAP`, `AMOUNT_TOO_LOW`, `AMOUNT_TOO_HIGH`, `UNSUPPORTED_CURRENCY`, `TOO_MANY_OPEN_TOPUPS`, `PAYMENT_REJECTED`, `PAYMENT_UNAVAILABLE`, `QUOTE_UNAVAILABLE` and `NOT_INSTANT_ACCOUNT`, and the credentials file has `CREDENTIALS_FILE_PERMISSIONS`, `CREDENTIALS_FILE_UNSAFE`, `CREDENTIALS_FILE_INVALID`, `CREDENTIALS_BASE_URL_MISMATCH`, `CREDENTIALS_NOT_WRITABLE` and `CREDENTIALS_WRITE_FAILED`. Requests time out instead of hanging. Problems on your own machine have their own codes, for example `OUTPUT_NOT_WRITABLE` and `OUTPUT_WRITE_FAILED` when a result cannot be saved.
+API errors come back as tool errors with the API's `code` and `message`, the HTTP status, a short hint and, for rate limits (HTTP 429), `retry_after_seconds`. Codes include `MIN_NUMBERS`, `UNKNOWN_SERVICE`, `UNKNOWN_COUNTRY`, `FILE_TOO_LARGE`, `VALIDATION_ERROR`, `INSUFFICIENT_BALANCE`, `NOT_FOUND`, `NOT_READY` and `throttled`. The account and top-up tools add `ACCOUNT_ALREADY_CONFIGURED`, `IP_ACCOUNT_LIMIT`, `DAILY_ACCOUNT_CAP`, `AMOUNT_TOO_LOW`, `AMOUNT_TOO_HIGH`, `UNSUPPORTED_CURRENCY`, `TOO_MANY_OPEN_TOPUPS`, `PAYMENT_REJECTED`, `PAYMENT_UNAVAILABLE`, `QUOTE_UNAVAILABLE`, `NOT_INSTANT_ACCOUNT`, `ALREADY_LINKED` and `LINK_KEY_NOT_ALLOWED`, and the credentials file has `CREDENTIALS_FILE_PERMISSIONS`, `CREDENTIALS_FILE_UNSAFE`, `CREDENTIALS_FILE_INVALID`, `CREDENTIALS_BASE_URL_MISMATCH`, `CREDENTIALS_NOT_WRITABLE` and `CREDENTIALS_WRITE_FAILED`. Requests time out instead of hanging. Problems on your own machine have their own codes, for example `OUTPUT_NOT_WRITABLE` and `OUTPUT_WRITE_FAILED` when a result cannot be saved.
 
 ## Offline reference data
 
