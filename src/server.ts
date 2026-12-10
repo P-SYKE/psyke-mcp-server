@@ -992,7 +992,8 @@ export function createServer(deps: ServerDeps = {}): McpServer {
             throw new ToolInputError("UNKNOWN_SERVICE", `Unknown service_code "${serviceCode}". Live codes: ${services.map((s) => s.code).join(", ")}.`);
           }
           const current = localCount * service.price_per_number;
-          if (current > args.max_cost_usd + 1e-9) {
+          // Compared at the 6-decimal resolution the API bills in, so the value a dry run suggests always passes its own check.
+          if (Math.round(current * 1e6) > Math.round(args.max_cost_usd * 1e6)) {
             throw new ToolInputError(
               "COST_ABOVE_MAX",
               `The current estimate is ${formatUsd(current)} USD (${localCount} numbers at ${service.price_per_number} USD), which is above max_cost_usd ${args.max_cost_usd}. ` +
@@ -1009,7 +1010,8 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         if (replayed) {
           warnings.unshift(
             "REPLAYED: an order with this idempotency_key already existed, so the original order was returned and nothing new was charged. " +
-              "The arguments of this call were not used.",
+              "The arguments of this call were not used. This is the earlier order, with its earlier result: to check the same list again as a new, separately charged order, " +
+              "ask the user and call with a new idempotency_key of your own.",
           );
           if (failedReplay) {
             warnings.push(
@@ -1031,7 +1033,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
               : `The server accepted and billed ${order.input_count} numbers; the local count was ${localCount}. The charged amount is order.cost.`,
           );
         }
-        if (!replayed && args.max_cost_usd !== undefined && Number.parseFloat(order.cost) > args.max_cost_usd + 1e-9) {
+        if (!replayed && args.max_cost_usd !== undefined && Math.round(Number.parseFloat(order.cost) * 1e6) > Math.round(args.max_cost_usd * 1e6)) {
           warnings.push(`The charged cost ${order.cost} USD is above max_cost_usd ${args.max_cost_usd}: the server counted more numbers than the local estimate. Tell the user.`);
         }
         return ok({

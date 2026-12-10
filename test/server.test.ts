@@ -405,6 +405,14 @@ describe("psyke_submit_verification", () => {
     const within = await call("psyke_submit_verification", { ...base, numbers: usNumbers(2000), confirm_charge: true, max_cost_usd: 0.8 });
     expect(within.data.charged).toBe(true);
     expect(m.count("POST /orders")).toBe(1);
+    // The value a dry run suggests always passes its own check, also when the product is not a round number.
+    for (const count of [2001, 2003, 2999]) {
+      const dry = await call("psyke_submit_verification", { ...base, service_code: "ws-registered", numbers: usNumbers(count) });
+      const suggested = Number(/max_cost_usd: ([0-9]+(?:\.[0-9]+)?)/.exec(dry.data.next_step)?.[1]);
+      expect(suggested).toBe(Number(dry.data.estimate.estimated_cost_usd));
+      const go = await call("psyke_submit_verification", { ...base, service_code: "ws-registered", numbers: usNumbers(count), confirm_charge: true, idempotency_key: dry.data.idempotency_key, max_cost_usd: suggested });
+      expect(go.isError, `count ${count}`).toBe(false);
+    }
     // The server billed more than the ceiling (it counted more numbers): said plainly.
     const m2 = mockFetch(apiRoutes({ "POST /orders": () => json({ ...ORDER_OK, input_count: 4000, cost: "1.600000" }, 201) }));
     const second = await connect({ key: TEST_KEY, fetch: m2.fetch });
