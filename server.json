@@ -1,0 +1,38 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.limvest/psyke-mcp-server",
+  "title": "PSYKE Number Intelligence",
+  "description": "Clean phone lists to E.164 offline and run bulk Telegram and WhatsApp registration checks.",
+  "version": "1.0.0",
+  "websiteUrl": "https://p-syke.com/numbercheck/",
+  "repository": {
+    "url": "https://github.com/limvest/psyke-mcp-server",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "psyke-mcp-server",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "PSYKE_API_KEY",
+          "description": "PSYKE API key (starts with rsl_live_). Optional: psyke_format_e164 and psyke_estimate_cost work without it; the other tools need it.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "PSYKE_API_BASE_URL",
+          "description": "Override for the API base URL. Defaults to https://api.p-syke.com/api/reseller.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,56 @@
+{
+  "name": "psyke-mcp-server",
+  "version": "1.0.0",
+  "description": "MCP server for PSYKE Number Intelligence: clean phone lists to E.164 offline, estimate cost, and run bulk Telegram / WhatsApp registration checks with a spend-confirmation guard.",
+  "mcpName": "io.github.limvest/psyke-mcp-server",
+  "type": "module",
+  "bin": {
+    "psyke-mcp-server": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "clean": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\"",
+    "build": "npm run clean && tsc -p tsconfig.json && node -e \"require('node:fs').chmodSync('dist/index.js',0o755)\"",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "prepack": "npm run build"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "phone-validation",
+    "e164",
+    "telegram",
+    "whatsapp",
+    "list-hygiene",
+    "psyke"
+  ],
+  "license": "MIT",
+  "author": "PSYKE (https://p-syke.com/)",
+  "homepage": "https://p-syke.com/numbercheck/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/limvest/psyke-mcp-server.git"
+  },
+  "bugs": {
+    "url": "https://github.com/limvest/psyke-mcp-server/issues"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "libphonenumber-js": "^1.13.18",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^18.19.130",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}
