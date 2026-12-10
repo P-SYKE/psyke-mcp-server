@@ -361,6 +361,7 @@ describe("psyke_submit_verification", () => {
     expect(r.data).toMatchObject({ charged: false, replayed: true });
     expect(r.data.warnings[0]).toMatch(/^REPLAYED/);
     expect(r.data.warnings.join(" ")).toMatch(/original order differs/);
+    expect(m.count("POST /orders")).toBe(1);
   });
 
   it("validates everything locally before any request", async () => {
@@ -471,6 +472,19 @@ describe("psyke_submit_verification", () => {
     expect(r.data.idempotency_key).toBe("k-timeout");
     expect(r.data.next_step).toContain("k-timeout");
     expect(m.count("POST /orders")).toBe(1);
+  });
+
+  it("does not claim 'not charged' for an error page that did not come from the API", async () => {
+    for (const status of [408, 502]) {
+      const m = mockFetch(apiRoutes({ "POST /orders": () => new Response("<html>proxy error</html>", { status, headers: { "content-type": "text/html" } }) }));
+      const { call } = await connect({ key: TEST_KEY, fetch: m.fetch, idempotencyKeys: ["k-proxy"] });
+      const r = await call("psyke_submit_verification", { ...base, numbers: usNumbers(2000), confirm_charge: true });
+      expect(r.isError).toBe(true);
+      expect(r.data.error).toMatchObject({ code: `HTTP_${status}`, http_status: status });
+      expect(r.data.charged).toBe("unknown");
+      expect(r.data.next_step).toContain("k-proxy");
+      expect(m.count("POST /orders")).toBe(1);
+    }
   });
 
   it("uploads a number-list file unchanged", async () => {
@@ -605,6 +619,34 @@ describe("psyke_get_result", () => {
     expect(r.data).toMatchObject({ saved_to: target, total_rows: 1234, preview_rows_returned: 2 });
     expect(await fs.readFile(target, "utf8")).toBe(body);
     expect((await fs.readdir(tmp)).filter((f) => f.endsWith(".part"))).toEqual([]);
+  });
+
+  it("saves a multi-chunk download byte for byte, with lines split across chunks", async () => {
+    const body = csvOf(3000);
+    const bytes = new TextEncoder().encode(body);
+    const chunked = () => {
+      let offset = 0;
+      const stream = new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset >= bytes.length) {
+            controller.close();
+            return;
+          }
+          // 1013 is prime, so chunk edges fall in the middle of lines.
+          controller.enqueue(bytes.slice(offset, offset + 1013));
+          offset += 1013;
+        },
+      });
+      return new Response(stream, { headers: { "content-type": "text/csv; charset=utf-8" } });
+    };
+    const m = mockFetch({ "GET /orders/A1/result": chunked });
+    const { call } = await connect({ key: TEST_KEY, fetch: m.fetch });
+    const target = path.join(tmp, "chunked.csv");
+    const r = await call("psyke_get_result", { order_id: "A1", output_path: target, preview_rows: 5 });
+    expect(r.isError).toBe(false);
+    expect(r.data).toMatchObject({ total_rows: 3000, total_bytes: bytes.length, preview_rows_returned: 5, saved_to: target });
+    expect(r.data.preview[4]).toEqual(["14155550004", "1004", "user4"]);
+    expect(Buffer.compare(await fs.readFile(target), Buffer.from(bytes))).toBe(0);
   });
 
   it("refuses to overwrite an existing file unless overwrite is true", async () => {

@@ -71,7 +71,7 @@ class ToolInputError extends Error {
 
 function hintFor(error: PsykeApiError): string {
   if (error.status === 401) {
-    return `The API key was rejected. Check PSYKE_API_KEY in this MCP server's configuration; keys are managed at ${LINKS.product}.`;
+    return `The API key was rejected. Check PSYKE_API_KEY in this MCP server's configuration. See ${LINKS.product} and ${LINKS.docs}.`;
   }
   if (error.status === 429) {
     return error.retryAfterSeconds !== undefined
@@ -853,7 +853,7 @@ export function createServer(deps: ServerDeps = {}): McpServer {
             "REPLAYED: an order with this idempotency_key already existed, so the original order was returned and nothing new was charged. " +
               "The arguments of this call were not used.",
           );
-          if (order.service_code !== serviceCode || order.country.toUpperCase() !== country || order.input_count !== localCount) {
+          if (order.service_code !== serviceCode || order.country.toUpperCase() !== country) {
             warnings.push(
               `The original order differs from this request (original: ${order.service_code}, ${order.country}, ${order.input_count} numbers). ` +
                 "To place a different order, use a new idempotency_key.",
@@ -873,8 +873,13 @@ export function createServer(deps: ServerDeps = {}): McpServer {
       } catch (error) {
         if (!postStarted) return failure(error, { charged: false, order_created: false });
         // The POST was sent. Whether it charged depends on how it failed.
+        // Only an error object produced by the API itself proves that nothing was charged. A 4xx or 5xx
+        // without an API code (a proxy page, for example) says nothing about what the origin did.
         const definite =
-          error instanceof PsykeApiError && error.kind === "http" && ((error.status >= 400 && error.status < 500) || error.code === "ORDER_REF_CONFLICT");
+          error instanceof PsykeApiError &&
+          error.kind === "http" &&
+          !error.code.startsWith("HTTP_") &&
+          ((error.status >= 400 && error.status < 500) || error.code === "ORDER_REF_CONFLICT");
         if (definite) return failure(error, { charged: false, order_created: false, idempotency_key: idempotencyKey });
         return failure(error, {
           charged: "unknown",
@@ -969,7 +974,13 @@ export function createServer(deps: ServerDeps = {}): McpServer {
         const handle = tempHandle;
         const download = await client.downloadResult(orderId, async (chunk) => {
           collector.push(chunk);
-          if (handle) await handle.writeFile(chunk);
+          if (handle) {
+            let written = 0;
+            while (written < chunk.byteLength) {
+              const { bytesWritten } = await handle.write(chunk, written, chunk.byteLength - written);
+              written += bytesWritten;
+            }
+          }
         });
         collector.end();
 
