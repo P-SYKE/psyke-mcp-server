@@ -1,12 +1,12 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.limvest/psyke-mcp-server",
+  "name": "io.github.P-SYKE/psyke-mcp-server",
   "title": "PSYKE Number Intelligence",
   "description": "Clean phone lists to E.164 offline and run bulk Telegram and WhatsApp registration checks.",
   "version": "1.0.0",
   "websiteUrl": "https://p-syke.com/numbercheck/",
   "repository": {
-    "url": "https://github.com/limvest/psyke-mcp-server",
+    "url": "https://github.com/P-SYKE/psyke-mcp-server",
     "source": "github"
   },
   "packages": [

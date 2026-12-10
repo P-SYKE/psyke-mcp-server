@@ -2,7 +2,7 @@
   "name": "psyke-mcp-server",
   "version": "1.0.0",
   "description": "MCP server for PSYKE Number Intelligence: clean phone lists to E.164 offline, estimate cost, and run bulk Telegram / WhatsApp registration checks with a spend-confirmation guard.",
-  "mcpName": "io.github.limvest/psyke-mcp-server",
+  "mcpName": "io.github.P-SYKE/psyke-mcp-server",
   "type": "module",
   "bin": {
     "psyke-mcp-server": "dist/index.js"
@@ -38,10 +38,10 @@
   "homepage": "https://p-syke.com/numbercheck/",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/limvest/psyke-mcp-server.git"
+    "url": "git+https://github.com/P-SYKE/psyke-mcp-server.git"
   },
   "bugs": {
-    "url": "https://github.com/limvest/psyke-mcp-server/issues"
+    "url": "https://github.com/P-SYKE/psyke-mcp-server/issues"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
